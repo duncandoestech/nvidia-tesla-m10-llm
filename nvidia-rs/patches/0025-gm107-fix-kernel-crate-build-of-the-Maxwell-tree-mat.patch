@@ -1,0 +1,75 @@
+From fa507f1822888b6214d69c56919cac58780a76a0 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 08:56:10 -0600
+Subject: [PATCH 25/74] gm107: fix kernel-crate build of the Maxwell tree
+ (match commas, Option unwrap)
+
+cargo gates do not compile kernel/; make modules does. Found by the
+hwtest 17 build. uvm_hw_tree_write64 used ? in a fn returning ().
+---
+ reports/kernel-module-codegen-validation.json | 4 ++--
+ src/nvidia/kernel/rmapi_node.rs               | 6 ++----
+ src/nvidia/kernel/uvm_node.rs                 | 8 ++++----
+ 3 files changed, 8 insertions(+), 10 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 5878588..7d7285f 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "24a9fe29dc0bd6614634509c47f04b1579261133dff8d67acfec2391f0fe1214",
+-  "module_sha256": "b13c8cdf825df6b638bec93d0b9ff75e99659ba2305218f251dcca2c54241a6a",
++  "object_sha256": "de3ae2a96bda2e790a845e45a61bbcf20b9dd4d811166005b45b27d3642f67d8",
++  "module_sha256": "b6daa8e817451ad99be58eb2f0c622d73451fa284f4771b7aeec5e5e8119bec0",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 4be46cf..75ed6e1 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -1057,10 +1057,8 @@ pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option
+ 
+ #[cfg(not(nv_rs_edu_guest))]
+ pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
+-    unsafe {
+-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+-            .by_gpu_mut(gpu_id)?
+-            .uvm_tree_write64(phys, val)
++    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
++        engine.uvm_tree_write64(phys, val);
+     }
+ }
+ 
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index 400f84f..77eedfe 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -154,8 +154,8 @@ impl SysmemPageTree {
+         // directory at 0x210000.
+         let root = if self.maxwell {
+             match unsafe { rmapi_node::uvm_hw_tree_alloc_page(gpu_id, 0x4000) } {
+-                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0)
+-                None => None
++                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0),
++                None => None,
+             }
+         } else {
+             self.alloc_page(u32::MAX, 0, 0)
+@@ -233,8 +233,8 @@ impl SysmemPageTree {
+             match unsafe {
+                 rmapi_node::uvm_hw_tree_alloc_page(self.gpu_id, mmu_v1::small_pt_bytes(self.big_shift))
+             } {
+-                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)
+-                None => return None
++                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)?,
++                None => return None,
+             }
+         } else {
+             self.alloc_page(parent as u32, slot, level)?
+-- 
+2.56.1
+

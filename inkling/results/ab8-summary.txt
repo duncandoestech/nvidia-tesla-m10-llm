@@ -1,0 +1,9 @@
+== gw1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1)
+  gw1-r1 fresh write 20.0 read 25.4 draft 358/652
+  gw1-r2 fresh write 20.4 read 43.5 draft 320/561
+== gw0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1)
+  gw0-r1 fresh write 19.2 read 27.8 draft 293/582
+  gw0-r2 fresh write 19.4 read 46.7 draft 296/577
+PROF drafter calls 871, 13.379 ms a call; DSpark block 11.032 ms (4.0 rows), 1.64 steps a call at 1.425 ms
+PROF T=2-4 steps 390 gpu 124.333 ms/step, before-step gap 89.827 ms | embed 0.030 | mix+ctl 7.688 | norms 0.653 | qkv 8.
+ab8 DONE

@@ -1,0 +1,353 @@
+
+=== 2026-12-02 00:38:44 packages (qemu, busybox, clang/lld for the build, unicorn for oracles)
+Updating and loading repositories:
+ Fedora 44 - x86_64 - Updates           100% |   4.9 KiB/s |   4.6 KiB |  00m01s
+ RPM Fusion for Fedora 44 - Nonfree - U 100% |   6.2 KiB/s |   5.7 KiB |  00m01s
+ RPM Fusion for Fedora 44 - Nonfree     100% |   6.0 KiB/s |   5.6 KiB |  00m01s
+ RPM Fusion for Fedora 44 - Free - Upda 100% |   5.1 KiB/s |   3.8 KiB |  00m01s
+ RPM Fusion for Fedora 44 - Free        100% |   4.6 KiB/s |   3.4 KiB |  00m01s
+ nvidia-container-toolkit               100% |   4.9 KiB/s |   2.9 KiB |  00m01s
+ Fedora 44 openh264 (From Cisco) - x86_ 100% |   1.4 KiB/s | 986.0   B |  00m01s
+ Fedora 44 - x86_64                     100% |  30.4 KiB/s |  20.7 KiB |  00m01s
+ Docker CE Stable - x86_64              100% |   3.3 KiB/s |   2.0 KiB |  00m01s
+ cuda-fedora44-x86_64                   100% |   6.7 KiB/s |   3.9 KiB |  00m01s
+Repositories loaded.
+Package "python3-pip-26.0.1-3.fc44.noarch" is already installed.
+
+Total size of inbound packages is 116 MiB. Need to download 116 MiB.
+After this operation, 492 MiB extra will be used (install 492 MiB, remove 0 B).
+[  1/105] qemu-kvm-2:10.2.2-1.fc44.x86_ 100% |  38.4 KiB/s |  15.3 KiB |  00m00s
+[  2/105] libpmem-0:2.1.0-5.fc44.x86_64 100% | 198.0 KiB/s | 108.7 KiB |  00m01s
+[  3/105] libslirp-0:4.9.1-3.fc44.x86_6 100% | 318.5 KiB/s |  80.9 KiB |  00m00s
+[  4/105] libxdp-0:1.6.3-1.fc44.x86_64  100% | 415.6 KiB/s |  71.9 KiB |  00m00s
+[  5/105] seabios-bin-0:1.17.0-10.fc44. 100% | 598.1 KiB/s | 189.6 KiB |  00m00s
+[  6/105] seavgabios-bin-0:1.17.0-10.fc 100% | 423.3 KiB/s |  51.6 KiB |  00m00s
+[  7/105] qemu-system-x86-2:10.2.2-1.fc 100% | 131.5 KiB/s |  17.1 KiB |  00m00s
+[  8/105] qemu-common-2:10.2.2-1.fc44.x 100% | 589.6 KiB/s | 578.4 KiB |  00m01s
+[  9/105] qemu-audio-alsa-2:10.2.2-1.fc 100% | 195.9 KiB/s |  25.5 KiB |  00m00s
+[ 10/105] qemu-audio-dbus-2:10.2.2-1.fc 100% | 241.7 KiB/s |  77.1 KiB |  00m00s
+[ 11/105] qemu-audio-jack-2:10.2.2-1.fc 100% | 239.7 KiB/s |  24.0 KiB |  00m00s
+[ 12/105] qemu-audio-oss-2:10.2.2-1.fc4 100% | 181.1 KiB/s |  24.1 KiB |  00m00s
+[ 13/105] qemu-audio-pa-2:10.2.2-1.fc44 100% | 270.7 KiB/s |  25.7 KiB |  00m00s
+[ 14/105] qemu-audio-pipewire-2:10.2.2- 100% | 287.9 KiB/s |  32.2 KiB |  00m00s
+[ 15/105] qemu-audio-sdl-2:10.2.2-1.fc4 100% | 247.0 KiB/s |  22.5 KiB |  00m00s
+[ 16/105] qemu-audio-spice-2:10.2.2-1.f 100% | 280.5 KiB/s |  21.6 KiB |  00m00s
+[ 17/105] qemu-block-blkio-2:10.2.2-1.f 100% | 287.9 KiB/s |  27.9 KiB |  00m00s
+[ 18/105] qemu-block-curl-2:10.2.2-1.fc 100% | 272.8 KiB/s |  27.0 KiB |  00m00s
+[ 19/105] qemu-block-dmg-2:10.2.2-1.fc4 100% | 162.6 KiB/s |  19.5 KiB |  00m00s
+[ 20/105] qemu-block-gluster-2:10.2.2-1 100% | 195.8 KiB/s |  28.8 KiB |  00m00s
+[ 21/105] qemu-block-iscsi-2:10.2.2-1.f 100% | 298.1 KiB/s |  36.1 KiB |  00m00s
+[ 22/105] qemu-block-nfs-2:10.2.2-1.fc4 100% | 270.9 KiB/s |  27.1 KiB |  00m00s
+[ 23/105] qemu-block-rbd-2:10.2.2-1.fc4 100% | 254.4 KiB/s |  32.1 KiB |  00m00s
+[ 24/105] ipxe-roms-qemu-0:20240119-5.g 100% | 702.9 KiB/s |   1.7 MiB |  00m02s
+[ 25/105] qemu-char-baum-2:10.2.2-1.fc4 100% | 241.3 KiB/s |  24.4 KiB |  00m00s
+[ 26/105] qemu-block-ssh-2:10.2.2-1.fc4 100% |  76.9 KiB/s |  30.3 KiB |  00m00s
+[ 27/105] qemu-char-spice-2:10.2.2-1.fc 100% | 123.3 KiB/s |  23.1 KiB |  00m00s
+[ 28/105] qemu-device-display-qxl-2:10. 100% | 300.0 KiB/s |  45.6 KiB |  00m00s
+[ 29/105] qemu-device-display-virtio-gp 100% | 309.4 KiB/s |  42.1 KiB |  00m00s
+[ 30/105] qemu-device-display-virtio-gp 100% | 134.9 KiB/s |  19.7 KiB |  00m00s
+[ 31/105] qemu-device-display-vhost-use 100% | 631.6 KiB/s | 270.3 KiB |  00m00s
+[ 32/105] qemu-device-display-virtio-gp 100% | 146.0 KiB/s |  31.5 KiB |  00m00s
+[ 33/105] qemu-device-display-virtio-gp 100% | 187.9 KiB/s |  19.3 KiB |  00m00s
+[ 34/105] qemu-device-display-virtio-gp 100% |  55.7 KiB/s |  20.4 KiB |  00m00s
+[ 35/105] qemu-device-display-virtio-gp 100% | 364.0 KiB/s |  29.1 KiB |  00m00s
+[ 36/105] qemu-device-display-virtio-gp 100% |  79.4 KiB/s |  19.4 KiB |  00m00s
+[ 37/105] qemu-device-display-virtio-vg 100% | 119.1 KiB/s |  22.0 KiB |  00m00s
+[ 38/105] qemu-device-display-virtio-vg 100% | 101.8 KiB/s |  19.6 KiB |  00m00s
+[ 39/105] qemu-device-display-virtio-vg 100% | 139.7 KiB/s |  19.7 KiB |  00m00s
+[ 40/105] qemu-device-uefi-vars-2:10.2. 100% | 327.7 KiB/s |  38.3 KiB |  00m00s
+[ 41/105] qemu-device-usb-host-2:10.2.2 100% | 279.3 KiB/s |  33.8 KiB |  00m00s
+[ 42/105] qemu-device-usb-redirect-2:10 100% | 341.8 KiB/s |  40.3 KiB |  00m00s
+[ 43/105] qemu-device-usb-smartcard-2:1 100% | 341.6 KiB/s |  28.0 KiB |  00m00s
+[ 44/105] qemu-ui-curses-2:10.2.2-1.fc4 100% | 151.3 KiB/s |  27.4 KiB |  00m00s
+[ 45/105] qemu-ui-egl-headless-2:10.2.2 100% | 110.0 KiB/s |  21.3 KiB |  00m00s
+[ 46/105] qemu-ui-gtk-2:10.2.2-1.fc44.x 100% | 229.0 KiB/s |  44.9 KiB |  00m00s
+[ 47/105] qemu-ui-opengl-2:10.2.2-1.fc4 100% | 339.4 KiB/s |  29.5 KiB |  00m00s
+[ 48/105] qemu-pr-helper-2:10.2.2-1.fc4 100% | 461.1 KiB/s | 367.5 KiB |  00m01s
+[ 49/105] qemu-ui-sdl-2:10.2.2-1.fc44.x 100% | 312.2 KiB/s |  32.2 KiB |  00m00s
+[ 50/105] qemu-ui-spice-app-2:10.2.2-1. 100% | 223.6 KiB/s |  21.7 KiB |  00m00s
+[ 51/105] qemu-ui-spice-core-2:10.2.2-1 100% | 401.1 KiB/s |  40.1 KiB |  00m00s
+[ 52/105] libblkio-0:1.5.0-5.fc44.x86_6 100% | 631.9 KiB/s | 340.6 KiB |  00m01s
+[ 53/105] spice-server-0:0.16.0-2.fc43. 100% | 641.9 KiB/s | 401.2 KiB |  00m01s
+[ 54/105] brlapi-0:0.8.7-8.fc44.x86_64  100% | 620.0 KiB/s | 192.8 KiB |  00m00s
+[ 55/105] libiscsi-0:1.20.3-4.fc44.x86_ 100% | 117.1 KiB/s | 100.5 KiB |  00m01s
+[ 56/105] virglrenderer-0:1.3.0-1.fc44. 100% | 395.2 KiB/s | 444.2 KiB |  00m01s
+[ 57/105] usbredir-0:0.15.0-3.fc44.x86_ 100% | 118.8 KiB/s |  51.2 KiB |  00m00s
+[ 58/105] libcacard-3:2.8.2-1.fc44.x86_ 100% | 488.3 KiB/s |  56.6 KiB |  00m00s
+[ 59/105] rutabaga-gfx-ffi-0:0.1.3-5.fc 100% | 218.3 KiB/s | 270.8 KiB |  00m01s
+[ 60/105] busybox-1:1.38.0-1.fc44.x86_6 100% | 654.2 KiB/s | 802.1 KiB |  00m01s
+[ 61/105] clang-0:22.1.8-4.fc44.x86_64  100% | 895.5 KiB/s |   7.1 MiB |  00m08s
+[ 62/105] clang-resource-filesystem-0:2 100% | 180.3 KiB/s |  15.9 KiB |  00m00s
+[ 63/105] lld-0:22.1.8-4.fc44.x86_64    100% | 164.5 KiB/s |  35.0 KiB |  00m00s
+[ 64/105] qemu-system-x86-core-2:10.2.2 100% | 494.9 KiB/s |   8.9 MiB |  00m18s
+[ 65/105] lld-libs-0:22.1.8-4.fc44.x86_ 100% | 262.0 KiB/s |   1.7 MiB |  00m07s
+[ 66/105] SDL2_image-0:2.8.12-1.fc44.x8 100% | 277.9 KiB/s | 110.9 KiB |  00m00s
+[ 67/105] libavif-0:1.3.0-4.fc44.x86_64 100% | 204.5 KiB/s | 125.8 KiB |  00m01s
+[ 68/105] sdl2-compat-0:2.32.74-1.fc44. 100% | 209.7 KiB/s | 140.7 KiB |  00m01s
+[ 69/105] vte291-0:0.84.1-1.fc44.x86_64 100% | 272.5 KiB/s | 503.6 KiB |  00m02s
+[ 70/105] simdutf-0:7.2.1-3.fc44.x86_64 100% | 209.8 KiB/s | 167.2 KiB |  00m01s
+[ 71/105] daxctl-libs-0:85-1.fc44.x86_6 100% |  58.5 KiB/s |  42.4 KiB |  00m01s
+[ 72/105] ndctl-libs-0:85-1.fc44.x86_64 100% | 149.5 KiB/s |  90.6 KiB |  00m01s
+[ 73/105] clang-libs-0:22.1.8-4.fc44.x8 100% |   1.0 MiB/s |  28.2 MiB |  00m29s
+[ 74/105] llvm-0:22.1.8-4.fc44.x86_64   100% |   1.1 MiB/s |  23.4 MiB |  00m22s
+[ 75/105] igvm-libs-0:0.4.0-10.fc44.x86 100% | 342.8 KiB/s | 229.7 KiB |  00m01s
+[ 76/105] libfdt-0:1.8.1-6.fc44.x86_64  100% | 217.9 KiB/s |  36.6 KiB |  00m00s
+[ 77/105] librdmacm-0:61.1^20260812git9 100% | 478.5 KiB/s |  78.5 KiB |  00m00s
+[ 78/105] qatzip-libs-0:2.0.0-1.fc44.x8 100% | 606.0 KiB/s |  77.0 KiB |  00m00s
+[ 79/105] xen-libs-0:4.21.2-6.fc44.x86_ 100% |   1.8 MiB/s | 674.2 KiB |  00m00s
+[ 80/105] passt-0:0^20261002.gcba3570-1 100% | 749.4 KiB/s | 331.2 KiB |  00m00s
+[ 81/105] virtiofsd-0:1.14.0-1.fc44.x86 100% |   1.4 MiB/s | 961.7 KiB |  00m01s
+[ 82/105] librados2-2:20.2.5-1.fc44.x86 100% |   1.1 MiB/s |   4.3 MiB |  00m04s
+[ 83/105] thrift-0:0.20.0-9.fc44.x86_64 100% | 397.7 KiB/s |   1.9 MiB |  00m05s
+[ 84/105] libpmemobj-0:2.1.0-5.fc44.x86 100% | 184.4 KiB/s | 163.9 KiB |  00m01s
+[ 85/105] libnfs-0:6.0.2-9.fc44.x86_64  100% | 228.0 KiB/s | 176.0 KiB |  00m01s
+[ 86/105] librbd1-2:20.2.5-1.fc44.x86_6 100% |   1.0 MiB/s |   3.3 MiB |  00m03s
+[ 87/105] libgfapi0-0:11.2-8.fc44.x86_6 100% |  60.6 KiB/s |  96.6 KiB |  00m02s
+[ 88/105] glusterfs-client-xlators-0:11 100% | 494.7 KiB/s | 794.6 KiB |  00m02s
+[ 89/105] gperftools-libs-0:2.18.1-1.fc 100% | 104.6 KiB/s | 316.6 KiB |  00m03s
+[ 90/105] libgfrpc0-0:11.2-8.fc44.x86_6 100% | 252.7 KiB/s |  50.5 KiB |  00m00s
+[ 91/105] libglusterfs0-0:11.2-8.fc44.x 100% | 676.0 KiB/s | 294.8 KiB |  00m00s
+[ 92/105] libgfxdr0-0:11.2-8.fc44.x86_6 100% |  94.4 KiB/s |  22.8 KiB |  00m00s
+[ 93/105] xen-licenses-0:4.21.2-6.fc44. 100% | 301.1 KiB/s |  44.9 KiB |  00m00s
+[ 94/105] vte-profile-0:0.84.1-1.fc44.x 100% |  95.2 KiB/s |  27.8 KiB |  00m00s
+[ 95/105] qatlib-0:26.08.0-1.fc44.x86_6 100% | 637.3 KiB/s | 272.1 KiB |  00m00s
+[ 96/105] libnbd-0:1.25.9-1.fc44.x86_64 100% | 156.0 KiB/s | 196.0 KiB |  00m01s
+[ 97/105] SDL3-0:3.4.20-1.fc44.x86_64   100% | 630.7 KiB/s |   1.2 MiB |  00m02s
+[ 98/105] libdecor-0:0.2.5-2.fc44.x86_6 100% | 131.3 KiB/s |  59.7 KiB |  00m00s
+[ 99/105] passt-selinux-0:0^20261002.gc 100% |  37.0 KiB/s |  30.8 KiB |  00m01s
+[100/105] edk2-ovmf-0:20260812-10.fc44. 100% | 807.6 KiB/s |  18.2 MiB |  00m23s
+[101/105] libomp-0:22.1.8-4.fc44.x86_64 100% | 602.6 KiB/s | 853.8 KiB |  00m01s
+[102/105] libomp-devel-0:22.1.8-4.fc44. 100% | 543.8 KiB/s | 532.4 KiB |  00m01s
+[103/105] qatlib-service-0:26.08.0-1.fc 100% |  69.0 KiB/s |  39.6 KiB |  00m01s
+[104/105] edk2-shell-x64-0:20260812-10. 100% | 206.1 KiB/s | 326.1 KiB |  00m02s
+[105/105] compiler-rt-0:22.1.8-4.fc44.x 100% |   1.0 MiB/s |   3.0 MiB |  00m03s
+--------------------------------------------------------------------------------
+[105/105] Total                         100% |   2.0 MiB/s | 116.2 MiB |  00m57s
+Running transaction
+[  1/107] Verify package files          100% |  63.0   B/s | 105.0   B |  00m02s
+[  2/107] Prepare transaction           100% | 291.0   B/s | 105.0   B |  00m00s
+[  3/107] Installing gperftools-libs-0: 100% |  51.0 MiB/s |   1.3 MiB |  00m00s
+[  4/107] Installing libgfxdr0-0:11.2-8 100% |  12.6 MiB/s |  51.7 KiB |  00m00s
+[  5/107] Installing libgfrpc0-0:11.2-8 100% |  36.6 MiB/s | 225.1 KiB |  00m00s
+[  6/107] Installing libglusterfs0-0:11 100% |  75.1 MiB/s | 923.1 KiB |  00m00s
+[  7/107] Installing daxctl-libs-0:85-1 100% |  12.4 MiB/s |  88.6 KiB |  00m00s
+[  8/107] Installing spice-server-0:0.1 100% |  84.0 MiB/s |   1.2 MiB |  00m00s
+[  9/107] Installing librdmacm-0:61.1^2 100% |  16.9 MiB/s | 155.9 KiB |  00m00s
+[ 10/107] Installing clang-resource-fil 100% |   3.3 MiB/s |  16.7 KiB |  00m00s
+[ 11/107] Installing ndctl-libs-0:85-1. 100% |  31.7 MiB/s | 227.3 KiB |  00m00s
+[ 12/107] Installing libpmem-0:2.1.0-5. 100% |   7.4 MiB/s | 423.3 KiB |  00m00s
+>>> Running sysusers scriptlet: qatlib-0:26.08.0-1.fc44.x86_64
+>>> Finished sysusers scriptlet: qatlib-0:26.08.0-1.fc44.x86_64
+>>> Scriptlet output:
+>>> Creating group 'qat' with GID 980.
+>>> 
+[ 13/107] Installing qatlib-0:26.08.0-1 100% |  20.8 MiB/s | 725.5 KiB |  00m00s
+[ 14/107] Installing virglrenderer-0:1. 100% |  84.3 MiB/s |   1.3 MiB |  00m00s
+[ 15/107] Installing qatzip-libs-0:2.0. 100% |  24.3 MiB/s | 174.1 KiB |  00m00s
+[ 16/107] Installing libpmemobj-0:2.1.0 100% |  37.9 MiB/s | 388.1 KiB |  00m00s
+[ 17/107] Installing clang-libs-0:22.1. 100% | 144.8 MiB/s | 109.8 MiB |  00m01s
+[ 18/107] Installing libiscsi-0:1.20.3- 100% |   5.2 MiB/s | 253.9 KiB |  00m00s
+[ 19/107] Installing glusterfs-client-x 100% |  65.4 MiB/s |   3.3 MiB |  00m00s
+[ 20/107] Installing libgfapi0-0:11.2-8 100% |  28.2 MiB/s | 231.0 KiB |  00m00s
+[ 21/107] Installing libomp-0:22.1.8-4. 100% |  66.3 MiB/s |   2.9 MiB |  00m00s
+[ 22/107] Installing passt-selinux-0:0^ 100% |  21.6 KiB/s | 379.0 KiB |  00m18s
+[ 23/107] Installing passt-0:0^20261002 100% |  33.8 MiB/s |   1.6 MiB |  00m00s
+[ 24/107] Installing libdecor-0:0.2.5-2 100% |  15.2 MiB/s | 171.4 KiB |  00m00s
+[ 25/107] Installing SDL3-0:3.4.20-1.fc 100% |  97.9 MiB/s |   3.2 MiB |  00m00s
+[ 26/107] Installing sdl2-compat-0:2.32 100% |  50.6 MiB/s | 414.2 KiB |  00m00s
+[ 27/107] Installing libnbd-0:1.25.9-1. 100% |  14.7 MiB/s | 510.8 KiB |  00m00s
+[ 28/107] Installing vte-profile-0:0.84 100% |   8.7 MiB/s |  53.4 KiB |  00m00s
+[ 29/107] Installing xen-licenses-0:4.2 100% |  12.8 MiB/s | 300.8 KiB |  00m00s
+[ 30/107] Installing xen-libs-0:4.21.2- 100% |  51.5 MiB/s |   1.9 MiB |  00m00s
+[ 31/107] Installing libnfs-0:6.0.2-9.f 100% |  54.3 MiB/s | 555.8 KiB |  00m00s
+[ 32/107] Installing thrift-0:0.20.0-9. 100% |  86.9 MiB/s |   5.6 MiB |  00m00s
+[ 33/107] Installing librados2-2:20.2.5 100% |  40.0 MiB/s |  16.3 MiB |  00m00s
+[ 34/107] Installing librbd1-2:20.2.5-1 100% |  42.3 MiB/s |  12.9 MiB |  00m00s
+[ 35/107] Installing libfdt-0:1.8.1-6.f 100% |  12.3 MiB/s |  63.0 KiB |  00m00s
+[ 36/107] Installing igvm-libs-0:0.4.0- 100% |  50.4 MiB/s | 464.7 KiB |  00m00s
+[ 37/107] Installing edk2-ovmf-0:202608 100% | 205.6 MiB/s |  45.4 MiB |  00m00s
+[ 38/107] Installing simdutf-0:7.2.1-3. 100% |  59.8 MiB/s | 612.8 KiB |  00m00s
+[ 39/107] Installing vte291-0:0.84.1-1. 100% |  19.4 MiB/s |   1.2 MiB |  00m00s
+[ 40/107] Installing libavif-0:1.3.0-4. 100% |  37.2 MiB/s | 266.9 KiB |  00m00s
+[ 41/107] Installing SDL2_image-0:2.8.1 100% |   8.9 MiB/s | 219.3 KiB |  00m00s
+[ 42/107] Installing lld-libs-0:22.1.8- 100% | 122.0 MiB/s |   6.1 MiB |  00m00s
+[ 43/107] Installing libcacard-3:2.8.2- 100% |  17.4 MiB/s | 124.8 KiB |  00m00s
+[ 44/107] Installing usbredir-0:0.15.0- 100% |  15.6 MiB/s | 111.6 KiB |  00m00s
+[ 45/107] Installing rutabaga-gfx-ffi-0 100% |  12.9 MiB/s | 619.7 KiB |  00m00s
+>>> Running sysusers scriptlet: brlapi-0:0.8.7-8.fc44.x86_64
+>>> Finished sysusers scriptlet: brlapi-0:0.8.7-8.fc44.x86_64
+>>> Scriptlet output:
+>>> Creating group 'brlapi' with GID 979.
+>>> 
+[ 46/107] Installing brlapi-0:0.8.7-8.f 100% |  11.0 MiB/s | 607.8 KiB |  00m00s
+[ 47/107] Installing libblkio-0:1.5.0-5 100% |  57.6 MiB/s | 766.5 KiB |  00m00s
+[ 48/107] Installing qemu-pr-helper-2:1 100% |  32.8 MiB/s |   1.0 MiB |  00m00s
+[ 49/107] Installing ipxe-roms-qemu-0:2 100% |  45.0 MiB/s |   2.7 MiB |  00m00s
+>>> Running sysusers scriptlet: qemu-common-2:10.2.2-1.fc44.x86_64
+>>> Finished sysusers scriptlet: qemu-common-2:10.2.2-1.fc44.x86_64
+>>> Scriptlet output:
+>>> Creating group 'qemu' with GID 107.
+>>> Creating user 'qemu' (qemu user) with UID 107 and GID 107.
+>>> 
+[ 50/107] Installing qemu-common-2:10.2 100% |  64.0 MiB/s |   2.6 MiB |  00m00s
+[ 51/107] Installing qemu-device-displa 100% |  17.2 MiB/s |  70.4 KiB |  00m00s
+[ 52/107] Installing qemu-ui-opengl-2:1 100% |   9.0 MiB/s |  36.8 KiB |  00m00s
+[ 53/107] Installing qemu-ui-spice-core 100% |  11.1 MiB/s |  68.5 KiB |  00m00s
+[ 54/107] Installing qemu-device-displa 100% |   3.8 MiB/s |  15.7 KiB |  00m00s
+[ 55/107] Installing qemu-device-displa 100% |   3.9 MiB/s |  20.0 KiB |  00m00s
+[ 56/107] Installing qemu-char-spice-2: 100% |   3.4 MiB/s |  21.0 KiB |  00m00s
+[ 57/107] Installing qemu-device-displa 100% |  11.5 MiB/s |  47.1 KiB |  00m00s
+[ 58/107] Installing qemu-device-displa 100% |   1.9 MiB/s |  11.6 KiB |  00m00s
+[ 59/107] Installing qemu-ui-spice-app- 100% |   2.6 MiB/s |  16.0 KiB |  00m00s
+[ 60/107] Installing qemu-device-displa 100% |   1.9 MiB/s |  11.8 KiB |  00m00s
+[ 61/107] Installing qemu-device-displa 100% |   3.9 MiB/s |  11.8 KiB |  00m00s
+[ 62/107] Installing qemu-device-displa 100% |   3.8 MiB/s |  11.7 KiB |  00m00s
+[ 63/107] Installing qemu-audio-spice-2 100% |   4.0 MiB/s |  16.2 KiB |  00m00s
+[ 64/107] Installing qemu-device-displa 100% |  21.4 MiB/s |  87.8 KiB |  00m00s
+[ 65/107] Installing qemu-ui-egl-headle 100% |   3.9 MiB/s |  16.1 KiB |  00m00s
+[ 66/107] Installing qemu-ui-gtk-2:10.2 100% |  17.0 MiB/s |  87.0 KiB |  00m00s
+[ 67/107] Installing qemu-ui-sdl-2:10.2 100% |  11.1 MiB/s |  45.3 KiB |  00m00s
+[ 68/107] Installing qemu-device-displa 100% |   3.8 MiB/s |  11.7 KiB |  00m00s
+[ 69/107] Installing qemu-device-displa 100% |   9.3 MiB/s |  38.3 KiB |  00m00s
+[ 70/107] Installing qemu-audio-alsa-2: 100% |   7.1 MiB/s |  29.1 KiB |  00m00s
+[ 71/107] Installing qemu-audio-dbus-2: 100% |  55.6 MiB/s | 284.8 KiB |  00m00s
+[ 72/107] Installing qemu-audio-jack-2: 100% |   5.0 MiB/s |  20.4 KiB |  00m00s
+[ 73/107] Installing qemu-audio-oss-2:1 100% |   5.0 MiB/s |  20.3 KiB |  00m00s
+[ 74/107] Installing qemu-audio-pa-2:10 100% |   6.9 MiB/s |  28.4 KiB |  00m00s
+[ 75/107] Installing qemu-audio-pipewir 100% |  11.0 MiB/s |  45.2 KiB |  00m00s
+[ 76/107] Installing qemu-audio-sdl-2:1 100% |   4.9 MiB/s |  20.3 KiB |  00m00s
+[ 77/107] Installing qemu-block-blkio-2 100% |   8.9 MiB/s |  36.6 KiB |  00m00s
+[ 78/107] Installing qemu-block-curl-2: 100% |   8.0 MiB/s |  32.6 KiB |  00m00s
+[ 79/107] Installing qemu-block-dmg-2:1 100% |   3.8 MiB/s |  11.8 KiB |  00m00s
+[ 80/107] Installing qemu-block-gluster 100% |   8.8 MiB/s |  36.0 KiB |  00m00s
+[ 81/107] Installing qemu-block-iscsi-2 100% |  12.5 MiB/s |  51.0 KiB |  00m00s
+[ 82/107] Installing qemu-block-nfs-2:1 100% |   7.1 MiB/s |  29.3 KiB |  00m00s
+[ 83/107] Installing qemu-block-rbd-2:1 100% |  10.1 MiB/s |  41.5 KiB |  00m00s
+[ 84/107] Installing qemu-block-ssh-2:1 100% |  10.5 MiB/s |  43.1 KiB |  00m00s
+[ 85/107] Installing qemu-char-baum-2:1 100% |   4.9 MiB/s |  20.0 KiB |  00m00s
+[ 86/107] Installing qemu-device-displa 100% |  76.9 MiB/s | 787.4 KiB |  00m00s
+[ 87/107] Installing qemu-device-uefi-v 100% |  15.3 MiB/s |  62.5 KiB |  00m00s
+[ 88/107] Installing qemu-device-usb-ho 100% |  11.8 MiB/s |  48.2 KiB |  00m00s
+[ 89/107] Installing qemu-device-usb-re 100% |  16.8 MiB/s |  68.9 KiB |  00m00s
+[ 90/107] Installing qemu-device-usb-sm 100% |   7.9 MiB/s |  32.2 KiB |  00m00s
+[ 91/107] Installing qemu-ui-curses-2:1 100% |   7.8 MiB/s |  40.2 KiB |  00m00s
+[ 92/107] Installing virtiofsd-0:1.14.0 100% |  95.3 MiB/s |   2.4 MiB |  00m00s
+[ 93/107] Installing seavgabios-bin-0:1 100% |  51.5 MiB/s | 369.0 KiB |  00m00s
+[ 94/107] Installing seabios-bin-0:1.17 100% |  94.0 MiB/s | 962.3 KiB |  00m00s
+[ 95/107] Installing libxdp-0:1.6.3-1.f 100% |  18.4 MiB/s | 169.9 KiB |  00m00s
+[ 96/107] Installing libslirp-0:4.9.1-3 100% |  19.8 MiB/s | 162.2 KiB |  00m00s
+[ 97/107] Installing qemu-system-x86-co 100% | 166.9 MiB/s |  60.6 MiB |  00m00s
+[ 98/107] Installing qemu-system-x86-2: 100% |  40.4 KiB/s | 124.0   B |  00m00s
+[ 99/107] Installing qemu-kvm-2:10.2.2- 100% |  60.5 KiB/s | 124.0   B |  00m00s
+[100/107] Installing lld-0:22.1.8-4.fc4 100% |   1.1 MiB/s |  45.4 KiB |  00m00s
+[101/107] Installing libomp-devel-0:22. 100% |  62.5 MiB/s |   2.9 MiB |  00m00s
+[102/107] Installing clang-0:22.1.8-4.f 100% | 170.0 MiB/s |  61.5 MiB |  00m00s
+[103/107] Installing qatlib-service-0:2 100% | 132.4 KiB/s |  73.1 KiB |  00m01s
+[104/107] Installing compiler-rt-0:22.1 100% | 145.6 MiB/s |  41.4 MiB |  00m00s
+[105/107] Installing edk2-shell-x64-0:2 100% |  96.7 MiB/s |   1.2 MiB |  00m00s
+[106/107] Installing llvm-0:22.1.8-4.fc 100% | 129.3 MiB/s |  86.4 MiB |  00m01s
+[107/107] Installing busybox-1:1.38.0-1 100% | 378.6 KiB/s |   1.4 MiB |  00m04s
+Complete!
+DNF_OK
+
+=== 2026-12-02 00:40:27 rustup
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory ($HOME/.cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env" # For sh/ash/dash/pdksh/bash
+cargo:rerun-if-env-changed=CC_x86_64-unknown-linux-gnu
+CC_x86_64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_x86_64_unknown_linux_gnu
+CC_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_linux_gnu
+CFLAGS_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+CFLAGS_x86_64-unknown-linux-gnu = None
+RUSTUP_OK
+
+=== 2026-12-02 00:40:34 clone nvdriver
+f817744 gv100: live nvidia-smi -pl power-cap governor (#136) and clean CE self-test fallback (#134)
+info: syncing channel updates for 1.100.0-x86_64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 6 components
+warn: the missing active toolchain `1.100.0-x86_64-unknown-linux-gnu` has been auto-installed
+warn: auto-installation is deprecated for most `rustup` commands
+warn: scripts relying on this behavior in `rustup` may stop working in the future
+warn: to install the active toolchain, use `rustup install` instead
+warn: see <https://github.com/rust-lang/rustup/issues/4836> for more info
+1.100.0-x86_64-unknown-linux-gnu (overridden by '/data/nvdriver-m10/nvdriver/rust-toolchain.toml')
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+=== 2026-12-02 00:42:15 NVIDIA 580.178.04 package (userspace + nv-kernel.o_binary for firmware extraction)
+NVPKG_OK
+-rw-r--r--+ 1 user user 112677456 Jul  7 07:38 /data/nvdriver-m10/NVIDIA-Linux-x86_64-580.178.04/kernel/nvidia/nv-kernel.o_binary
+-rw-r--r--+ 1 user user  17319944 Jul  7 07:18 /data/nvdriver-m10/NVIDIA-Linux-x86_64-580.178.04/kernel-open/nvidia/nv-kernel.o_binary
+
+=== 2026-12-02 00:45:00 make modules
+
+real	0m53.723s
+user	1m30.385s
+sys	0m6.190s
+MAKE_MODULES_RC=0
+  LD [M]  nvidia_rs.o
+  LD [M]  nvidia_rs_peermem.o
+  LD [M]  nvidia_rs_drm.o
+  MODPOST Module.symvers
+  CC [M]  nvidia_rs.mod.o
+  CC [M]  .module-common.o
+  CC [M]  nvidia_rs_modeset.mod.o
+  CC [M]  nvidia_rs_peermem.mod.o
+  CC [M]  nvidia_rs_drm.mod.o
+  LD [M]  nvidia_rs_modeset.ko
+  LD [M]  nvidia_rs_drm.ko
+  LD [M]  nvidia_rs.ko
+  BTF [M] nvidia_rs_modeset.ko
+Skipping BTF generation for nvidia_rs_modeset.ko due to unavailability of vmlinux
+  LD [M]  nvidia_rs_peermem.ko
+  BTF [M] nvidia_rs_drm.ko
+Skipping BTF generation for nvidia_rs_drm.ko due to unavailability of vmlinux
+  BTF [M] nvidia_rs_peermem.ko
+Skipping BTF generation for nvidia_rs_peermem.ko due to unavailability of vmlinux
+  BTF [M] nvidia_rs.ko
+Skipping BTF generation for nvidia_rs.ko due to unavailability of vmlinux
+make[2]: Leaving directory '/data/nvdriver-m10/nvdriver/kernel-open'
+make[1]: Leaving directory '/usr/src/kernels/7.3.4-200.fc44.x86_64'
+cd /data/nvdriver-m10/nvdriver && python3 tools/check_kernel_module.py
+{"passed": true, "checks": {"data_relocation_targets_resolve_to_instructions": true, "module_present": true, "no_SIMD_x87_registers": true, "no_ARM64_NEON_FP": true, "no_ARM64_x18_clobber_under_scs": true, "no_naked_ret_under_rethunk": true, "no_bare_indirect_branch_under_retpoline": true, "no_unhardened_sls_return": true, "no_Rust_unwind_sections": true, "bounded_fixed_function_stack": true, "no_dynamic_RSP_subtraction": true, "no_RSP_redzone_reference": true, "endbr64_at_data_relocation_targets": true, "protocol_exports_present": true, "no_unresolved_private_or_Rust_runtime_symbols": true, "no_unsupported_GOT_relocations": true, "distinct_diagnostic_module_name": true, "no_PCI_aliases": true}, "largest_stack": 1000, "functions_without_endbr": 3482, "data_relocations_to_code": 222, "data_relocation_targets_without_endbr": 0, "data_relocations_with_nonzero_addend": 0, "unresolved_code_targets": 0, "ambiguous_truncated_names": 0, "unattributable_duplicate_names": 2, "ibt_gate_enforced": true}
+-rw-rw-r--+ 1 user user  430096 Dec  2 00:45 kernel-open/nvidia_rs_drm.ko
+-rw-rw-r--+ 1 user user 9063984 Dec  2 00:45 kernel-open/nvidia_rs.ko
+-rw-rw-r--+ 1 user user  354328 Dec  2 00:45 kernel-open/nvidia_rs_modeset.ko
+-rw-rw-r--+ 1 user user  377216 Dec  2 00:45 kernel-open/nvidia_rs_peermem.ko
+
+=== 2026-12-02 00:45:54 done

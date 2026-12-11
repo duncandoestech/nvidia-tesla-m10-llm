@@ -1,0 +1,71 @@
+From 59f3df02160611031d436a26757fd15ccef5ea76 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:16:21 -0600
+Subject: [PATCH 09/20] DSpark FFN split over the cards (INK2_DS_SPLIT):
+ gate/up rows and down columns a quarter each, parts summed by xch at exchange
+ 120..
+
+---
+ ink2_v1.cu | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 6a1386b..1fe34da 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -314,6 +314,7 @@ struct Engine {
+     bool perm_on = getenv("INK2_PERM") ? atoi(getenv("INK2_PERM")) != 0 : false;   // p11: a window's expert jobs by expert (21. 11.: same speed, off)
+     int feed_t = getenv("INK2_FEED_T") ? std::max(1, std::min(MAXT, atoi(getenv("INK2_FEED_T")))) : 8;   // p23: 8 rows (16 rows: 239 ms, 8 rows: 56 ms)   // windows of the writing path when reading (test: 1 = token by token)
+     bool t1tt_on = getenv("INK2_T1TT") ? atoi(getenv("INK2_T1TT")) != 0 : true;   // p9: window GEMV with T at compile time
++    bool ds_split = NC > 1 && getenv("INK2_DS_SPLIT") && atoi(getenv("INK2_DS_SPLIT")) != 0;   // m10-opt: the DSpark FFN split over the cards
+     bool ds_t1 = getenv("INK2_DS_T1") ? atoi(getenv("INK2_DS_T1")) != 0 : true;      // p9: the drafter's GEMV by gemv8_t1T
+     bool pf_attb = getenv("INK2_PF_ATTB") ? atoi(getenv("INK2_PF_ATTB")) != 0 : true;   // p3f: window layers' attention in one batched call
+     bool pf_rb = getenv("INK2_PF_RB") ? atoi(getenv("INK2_PF_RB")) != 0 : false;        // p3f: R.B by k_rb instead of cuBLAS (no gain, off)
+@@ -1904,9 +1905,16 @@ struct Engine {
+             D.wo[il] = q8(K, b + "attn_output.weight", 0, -1, 0, -1, G);
+             D.kctx[il] = q8(K, b + "attn_k_ctx.weight", 0, -1, 0, -1, G);
+             D.vctx[il] = q8(K, b + "attn_v_ctx.weight", 0, -1, 0, -1, G);
++            if (ds_split) {   // m10-opt: this card's DFF / NC of the FFN (gate and up rows, down columns); sums by xch
++                const int f0 = K.c * (DFF / NC), f1 = f0 + DFF / NC;
++                D.gate[il] = q8(K, b + "ffn_gate.weight", f0, f1, 0, -1, G);
++                D.up[il] = q8(K, b + "ffn_up.weight", f0, f1, 0, -1, G);
++                D.down[il] = q8(K, b + "ffn_down.weight", 0, -1, f0, f1, G);
++            } else {
+             D.gate[il] = q8(K, b + "ffn_gate.weight", 0, -1, 0, -1, G);
+             D.up[il] = q8(K, b + "ffn_up.weight", 0, -1, 0, -1, G);
+             D.down[il] = q8(K, b + "ffn_down.weight", 0, -1, 0, -1, G);
++            }
+             D.attn_norm[il] = f32(K, b + "attn_norm.weight", 0, 0, G);
+             D.ffn_norm[il] = f32(K, b + "ffn_norm.weight", 0, 0, G);
+             D.dflare[il] = f32(K, b + "dflare_norm.weight", 0, 0, G);
+@@ -1998,6 +2006,10 @@ struct Engine {
+         CK(cudaSetDevice(K.dev));
+         int hp[DBLK];
+         for (int i = 0; i < DBLK; ++i) hp[i] = P + i;
++        if (ds_split) {   // m10-opt: exchanges 120.. of this forward's sequence numbers (a forward uses 97)
++            if (K.xidx > 120) throw std::runtime_error("ds_split: the forward used more than 120 exchanges");
++            K.xidx = 120;
++        }
+         CK(cudaMemcpyAsync(D.bpos, hp, R * sizeof(int), cudaMemcpyHostToDevice, K.st));
+         CK(cudaMemcpyAsync(K.x0, h_x0, (size_t) N * 4, cudaMemcpyHostToDevice, K.st));   // the anchor's embedding row (embed(0, a))
+         k_rms<<<1, 256, 0, K.st>>>(K.x0, N, K.tok_norm, D.x, N, N, eps);
+@@ -2018,10 +2030,12 @@ struct Engine {
+             dsgemv(K, D.wo[il], D.ao, NQ, D.o, N, R);
+             k_add<<<(R * N + 255) / 256, 256, 0, K.st>>>(D.x, D.x, D.o, (size_t) R * N);
+             k_rms<<<R, 256, 0, K.st>>>(D.x, N, D.ffn_norm[il], D.xn, N, N, eps);
+-            dsgemv(K, D.gate[il], D.xn, N, D.g, DFF, R);
+-            dsgemv(K, D.up[il], D.xn, N, D.u, DFF, R);
+-            k_ds_swiglu<<<(R * DFF + 255) / 256, 256, 0, K.st>>>(D.g, D.u, D.h, R * DFF);
+-            dsgemv(K, D.down[il], D.h, DFF, D.o, N, R);
++            const int FS = ds_split ? DFF / NC : DFF;   // m10-opt
++            dsgemv(K, D.gate[il], D.xn, N, D.g, FS, R);
++            dsgemv(K, D.up[il], D.xn, N, D.u, FS, R);
++            k_ds_swiglu<<<(R * FS + 255) / 256, 256, 0, K.st>>>(D.g, D.u, D.h, R * FS);
++            dsgemv(K, D.down[il], D.h, FS, D.o, N, R);
++            if (ds_split) xch(K, D.o, R * N);   // m10-opt: the cards' parts summed in card order
+             k_add<<<(R * N + 255) / 256, 256, 0, K.st>>>(D.x, D.x, D.o, (size_t) R * N);
+         }
+         k_rms<<<R, 256, 0, K.st>>>(D.x, N, D.outnorm, D.hid, N, N, eps);
+-- 
+2.56.1
+

@@ -1,0 +1,47 @@
+From c101388d94f172c6897cedd6c8660cefd815be78 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:20:00 -0600
+Subject: [PATCH 48/74] tools: warm-stock every die in multi-GPU guests, abort
+ if one is missed
+
+The warm-stock step only created /dev/nvidia0, so with several dies only the first
+was opened (and POSTed) by stock. nvidia_rs on an un-POSTed die froze the host once.
+Create a node per die and power the guest off before loading nvidia_rs unless stock
+nvidia-smi lists every die.
+---
+ tools/vm/run_vfio_guest_m10.py | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/tools/vm/run_vfio_guest_m10.py b/tools/vm/run_vfio_guest_m10.py
+index 173e6a7..e87e2d6 100644
+--- a/tools/vm/run_vfio_guest_m10.py
++++ b/tools/vm/run_vfio_guest_m10.py
+@@ -130,15 +130,21 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
+ # M10 exploration: let stock nvidia.ko POST (devinit) the freshly reset die, then unload it.
+ echo "NV_RS_VFIO_WARM_START"
+ insmod /kmods/stock/nvidia.ko && echo "WARM insmod ok"
+-mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null; mknod -m 666 /dev/nvidia0 c 195 0 2>/dev/null
++mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null
++i=0; while [ "$i" -lt "$GPU_COUNT" ]; do mknod -m 666 "/dev/nvidia$i" c 195 "$i" 2>/dev/null; i=$((i + 1)); done
+ grep "^nvidia" /proc/modules
+-LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L
++# Every die must be opened (and so POSTed) by stock; our driver on an un-POSTed die froze the host.
++WARM_SEEN=$(LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L | tee /dev/console | grep -c "^GPU ")
+ grep "^nvidia" /proc/modules; ls -l /proc/*/fd 2>/dev/null | grep -c nvidia
+ rmmod nvidia_uvm 2>/dev/null
+ i=0; until rmmod nvidia 2>/dev/null; do i=$((i+1)); [ $i -ge 20 ] && break; sleep 1; done
+ grep -q "^nvidia " /proc/modules && echo "WARM rmmod FAILED" || echo "WARM rmmod ok after $i retries"
+-rm -f /dev/nvidiactl /dev/nvidia0
+-echo "NV_RS_VFIO_WARM_END"
++rm -f /dev/nvidiactl; i=0; while [ "$i" -lt "$GPU_COUNT" ]; do rm -f "/dev/nvidia$i"; i=$((i + 1)); done
++if [ "$WARM_SEEN" -ne "$GPU_COUNT" ]; then
++    echo "NV_RS_VFIO_WARM_INCOMPLETE stock saw $WARM_SEEN of $GPU_COUNT GPUs; not loading nvidia_rs"
++    poweroff -f
++fi
++echo "NV_RS_VFIO_WARM_END $WARM_SEEN"
+ """
+         load_block = warm + f"""
+ if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+-- 
+2.56.1
+

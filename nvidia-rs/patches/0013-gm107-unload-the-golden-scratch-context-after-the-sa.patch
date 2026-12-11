@@ -1,0 +1,103 @@
+From d8c118782f73a44295547eef99bf8cdb841fe851 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:40:53 -0600
+Subject: [PATCH 13/74] gm107: unload the golden scratch context after the save
+ (_nv033702rm)
+
+hwtest 5: bind, replay and golden save 0x09 all succeed on the die, but cuCtxCreate still hangs with GR idle and no context switch pending while FECS still holds the golden scratch inst (0x409b00 = 0x800fcb9f). The GM107 sequence stopped after the save; GV100 create_golden ends with fecs_unload_ctx (bind 0x03 + save/unload 0x01, then clear bit 31 of GR_CUR_CTX) and a final wait_gr_idle. Add both to run_gm107_golden and create_golden_gm107, with notes 47470027/28/29 (unload status, mailbox, GR_CUR_CTX) and 4747002a (idle after unload).
+---
+ src/nvidia/kernel/rmapi_engine.rs | 25 +++++++++++++++++++++++++
+ src/nvidia/src/gpu/gr_golden.rs   | 20 ++++++++++++++++++--
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index d74831b..733d520 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -366,6 +366,13 @@ const NOTE_GM107_FAULT_INTR: u32 = 0x4747_0024; // 0x2100
+ const NOTE_GM107_FAULT_UNITS: u32 = 0x4747_0025; // 0x259c
+ const NOTE_GM107_FAULT_MMUCTL: u32 = 0x4747_0026; // 0x100c80
+ const NOTE_GM107_FAULT_UNIT_BASE: u32 = 0x4747_0030; // + unit*4 + field (unit 0..15)
++// Golden scratch-context unload (`_nv033702rm`, GV100 create_golden steps 6-7). hwtest 5:
++// the GM107 path stopped after the save, FECS kept the scratch context current
++// (`0x409b00 = 0x800fcb9f`) and the host's first real context switch never happened.
++const NOTE_GM107_UNLOAD: u32 = 0x4747_0027; // fecs_unload_ctx NvStatus
++const NOTE_GM107_UNLOAD_MB0: u32 = 0x4747_0028; // 0x409800 after unload
++const NOTE_GM107_UNLOAD_CURCTX: u32 = 0x4747_0029; // GR_CUR_CTX 0x409b00 after unload
++const NOTE_GM107_IDLE_POST: u32 = 0x4747_002a; // wait_gr_idle after unload
+ 
+ const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+ /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
+@@ -3088,6 +3095,24 @@ impl LiveEngine {
+         note(NOTE_GM107_SAVE, st.0);
+         note(NOTE_GM107_SAVE_MB0, self.rd32(0x409800));
+         note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
++        if st != NvStatus::OK {
++            return false;
++        }
++        // `_nv033702rm` (GV100 create_golden step 6): unload the golden scratch context —
++        // FECS bind (`0x03`) + save/unload (`0x01`) — then clear bit 31 of GR_CUR_CTX.
++        // hwtest 5: without this FECS keeps the scratch context current and the host's
++        // first real context switch never happens (hang). Expect status 0 and `0x409b00`
++        // with bit 31 clear.
++        let st = gr_golden::fecs_unload_ctx(self, inst);
++        note(NOTE_GM107_UNLOAD, st.0);
++        note(NOTE_GM107_UNLOAD_MB0, self.rd32(0x409800));
++        note(NOTE_GM107_UNLOAD_CURCTX, self.rd32(0x409b00));
++        if st != NvStatus::OK {
++            return false;
++        }
++        // Step 7 as GV100 does: GR must be idle again before the host schedules real work.
++        let st = gr_golden::wait_gr_idle(self);
++        note(NOTE_GM107_IDLE_POST, st.0);
+         st == NvStatus::OK
+     }
+ 
+diff --git a/src/nvidia/src/gpu/gr_golden.rs b/src/nvidia/src/gpu/gr_golden.rs
+index fbc32b0..87fffa9 100644
+--- a/src/nvidia/src/gpu/gr_golden.rs
++++ b/src/nvidia/src/gpu/gr_golden.rs
+@@ -659,7 +659,8 @@ pub fn create_golden<I: Io>(
+ ///
+ /// Sequence: `wait_gr_idle` -> `ctxsw_reset` (`_nv031734rm`) -> `fecs_bind`
+ /// (`_nv031605rm`, method `0x03`) -> `replay_init_lists_gm107` (`_nv033275rm`
+-/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`).
++/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`) ->
++/// `fecs_unload_ctx` (`_nv033702rm`) -> `wait_gr_idle`.
+ pub fn create_golden_gm107<I: Io>(
+     io: &mut I,
+     inst_block_phys: u64,
+@@ -682,7 +683,18 @@ pub fn create_golden_gm107<I: Io>(
+     if st != NvStatus::OK {
+         return st;
+     }
+-    fecs_golden_save(io, inst_block_phys)
++    let st = fecs_golden_save(io, inst_block_phys);
++    if st != NvStatus::OK {
++        return st;
++    }
++    // `_nv033702rm`: unload the golden scratch context and clear bit 31 of GR_CUR_CTX.
++    // Without this FECS keeps the scratch context current and the host's first real
++    // context switch never happens (hwtest 5 hang on the die).
++    let st = fecs_unload_ctx(io, inst_block_phys);
++    if st != NvStatus::OK {
++        return st;
++    }
++    wait_gr_idle(io)
+ }
+ 
+ /// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
+@@ -987,6 +999,10 @@ mod tests {
+         assert!(gr
+             .writes
+             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
++        // Golden scratch context unloaded (`_nv033702rm`): save (0x01) + GR_CUR_CTX bit 31
++        // cleared, as GV100 create_golden does.
++        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
++        assert!(gr.writes.contains(&(GR_CUR_CTX, 0x007f_db90)));
+         // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
+         assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
+         // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.
+-- 
+2.56.1
+

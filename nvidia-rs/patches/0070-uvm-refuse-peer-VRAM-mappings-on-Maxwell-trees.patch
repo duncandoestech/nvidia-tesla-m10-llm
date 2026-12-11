@@ -1,0 +1,34 @@
+From 5352305be2195603c5a9aef03609115404f8acfe Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 11:12:23 -0600
+Subject: [PATCH 70/74] uvm: refuse peer VRAM mappings on Maxwell trees
+
+map_external sent every non-GA10x peer through ensure_p2p_peer_id (GV100
+P2P mailbox registers) and v2 peer PTEs. On a GM107 tree that writes
+GV100 register offsets into the die and a v2 PTE into a v1 table: a
+forced P2P copy hung die 03 copy engine. Return NOT_SUPPORTED until a
+Maxwell peer path exists.
+---
+ src/nvidia/kernel/uvm_node.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index 0b0ca61..854bda0 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -1016,6 +1016,12 @@ impl Backend for KernelUvmBackend {
+                 return Ok(map_peer_bar1(tree, base, bus, length, attributes));
+             }
+         }
++        // Maxwell (GM10x) has neither the GV100 P2P mailbox nor v2 PTEs: ensure_p2p_peer_id would write GV100
++        // register offsets into the die and the v2 peer PTE below is garbage in a v1 table (2026-12-06: a forced
++        // P2P copy then hung die 03's copy engine). Refuse until a Maxwell peer path exists.
++        if is_peer_vram && tree.maxwell {
++            return Ok(status::NOT_SUPPORTED);
++        }
+         let peer_id = if is_peer_vram {
+             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
+             else {
+-- 
+2.56.1
+

@@ -1,0 +1,169 @@
+From 7d8d80ae594023c6a1508f3d6b5aa1cdaeded3b4 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:59:06 -0600
+Subject: [PATCH 15/74] gm107: leave CE0 and GRCE enabled (nouveau mc reset)
+ and note PMC_ENABLE at four stages
+
+hwtest 7: PMC_ENABLE 0x200 = 0xf011312c vs stock 0xbc35f16d - CE0 (bit 6), GRCE
+(bit 21) and the video engines (14/15/18) held in reset. GRCE shares runlist 0
+with GR and CUDA's GR TSG allocates its copy object on GRCE, so the runlist-0
+scheduler never completes the TSG switch.
+
+Neither PMC_ENABLE_ALL_CE path drops the bits: both are clear-then-restore from
+the value just read back, and both are conditional (latched HUB fault / stuck
+TSG preempt, and the GV100 PCE2LCE topology change).
+
+Enable CE0 and GRCE with nouveau nvkm_mc_reset semantics - nvkm_mask(0x200,
+mask, 0) then nvkm_mask(0x200, mask, mask) then read - rather than copying
+stock's value over. Note 0x200 after warm-stock (4c470008), after boot_gm10x
+_ctxsw (4c470009), after the golden (47470074) and at the end of activate_legacy
+(47470075).
+---
+ src/nvidia/kernel/adapter_start.rs | 18 +++++++++++++++++
+ src/nvidia/kernel/rmapi_engine.rs  | 15 ++++++++++++++
+ src/nvidia/src/gpu/gr_golden.rs    | 32 ++++++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index 714d356..cf58833 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -1611,6 +1611,11 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+ const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
+ /// GM107 FECS/GPCCS boot: microseconds until init-complete, or a negative errno.
+ const NOTE_LEGACY_CTXSW: u32 = 0x4c47_0007;
++/// PMC_ENABLE (`0x200`) at the two pre-activate stages, to locate where GM107 drops the
++/// copy-engine bits (hwtest 7: CE0 bit 6 and GRCE bit 21 in reset vs stock; the other two
++/// stages are noted in rmapi_engine as 47470074 / 47470075).
++const NOTE_LEGACY_PMC_WARM: u32 = 0x4c47_0008; // first BAR0 read of this bring-up
++const NOTE_LEGACY_PMC_CTXSW: u32 = 0x4c47_0009; // after boot_gm10x_ctxsw
+ 
+ /// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
+ const GM10X_NETLIST: u32 = 0x114_82b8;
+@@ -2004,6 +2009,11 @@ fn boot_maxwell_pascal_pre_gsp(
+ 
+     let mut guard = unsafe { lease.lock_register_io() }?;
+ 
++    // Warm-stock PMC_ENABLE: the first BAR0 read of this bring-up, before any of our writes.
++    // hwtest 7 ended with CE0 (bit 6) and GRCE (bit 21) in reset; this says whether they
++    // were already down when we took the die over from the harness's warm stock.
++    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_WARM, guard.read(0x200).unwrap_or(0)) };
++
+     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
+     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
+     let family = if profile.id.is_pascal() {
+@@ -2071,6 +2081,14 @@ fn boot_maxwell_pascal_pre_gsp(
+                             Err(error) => error as u32,
+                         };
+                         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_CTXSW, result) };
++                        let pmc_after_ctxsw = guard.read(0x200).unwrap_or(0);
++                        unsafe {
++                            nv_rs_bringup_note(
++                                pci,
++                                NOTE_LEGACY_PMC_CTXSW,
++                                pmc_after_ctxsw
++                            );
++                        };
+                     }
+                 }
+             }
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 65f2d46..fee4d45 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -391,6 +391,12 @@ const NOTE_GM107_CHK_GATE: u32 = 0x4747_0070; // 0x406000
+ const NOTE_GM107_CHK_XFER: u32 = 0x4747_0071; // 0x409c00
+ const NOTE_GM107_CHK_TPCMASK: u32 = 0x4747_0072; // 0x41ac94
+ const NOTE_GM107_CHK_SMDBGR: u32 = 0x4747_0073; // 0x419e10
++// PMC_ENABLE (0x200) at the two activate-side stages. The other two stage notes live in
++// adapter_start (4c470008 = warm-stock, first BAR0 read; 4c470009 = after boot_gm10x_ctxsw),
++// so the four together show where GM107 leaves the copy-engine bits down (hwtest 7: CE0
++// bit 6 and GRCE bit 21 in reset vs stock, GRCE sharing GR's runlist 0).
++const NOTE_GM107_PMC_GOLDEN: u32 = 0x4747_0074; // 0x200 after the golden + CE resets
++const NOTE_GM107_PMC_END: u32 = 0x4747_0075; // 0x200 at the end of activate_legacy
+ 
+ const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
+ /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
+@@ -2945,6 +2951,7 @@ impl LiveEngine {
+             note(NOTE_GM107_CHK_XFER, self.rd32(0x409c00));
+             note(NOTE_GM107_CHK_TPCMASK, self.rd32(0x41ac94));
+             note(NOTE_GM107_CHK_SMDBGR, self.rd32(0x419e10));
++            note(NOTE_GM107_PMC_END, self.rd32(0x200));
+         }
+     }
+ 
+@@ -3155,6 +3162,14 @@ impl LiveEngine {
+         // `0x400500` was still 0, so GR never got FIFO access and the host never asked
+         // FECS to load TSG 2. PFIFO `0x2140` is left at 0 - this bring-up polls.
+         gr_golden::gr_init_tail_gm107(self);
++        // Then leave the copy engines enabled. hwtest 7: `0x200` ended `0xf011312c` with
++        // CE0 (bit 6) and GRCE (bit 21) in reset while stock has both on; GRCE shares
++        // runlist 0 with GR and CUDA's GR TSG allocates its copy object on GRCE, so with
++        // it in reset the runlist-0 scheduler never completes the TSG switch. Sequence is
++        // nouveau's `nvkm_mc_reset` (clear the engine's bit, set it again, read back).
++        gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_CE0);
++        gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_GRCE);
++        note(NOTE_GM107_PMC_GOLDEN, self.rd32(0x200));
+         true
+     }
+ 
+diff --git a/src/nvidia/src/gpu/gr_golden.rs b/src/nvidia/src/gpu/gr_golden.rs
+index af77ecb..37111a7 100644
+--- a/src/nvidia/src/gpu/gr_golden.rs
++++ b/src/nvidia/src/gpu/gr_golden.rs
+@@ -700,6 +700,8 @@ pub fn create_golden_gm107<I: Io>(
+         return st;
+     }
+     gr_init_tail_gm107(io);
++    mc_reset_engine(io, PMC_RESET_CE0);
++    mc_reset_engine(io, PMC_RESET_GRCE);
+     NvStatus::OK
+ }
+ 
+@@ -741,6 +743,28 @@ pub fn gr_init_tail_gm107<I: Io>(io: &mut I) {
+     io.write32(FECS_HOST_INTR_ENABLE, 0x000e_0000);
+ }
+ 
++/// PMC reset bits of the copy engines GM107 has to leave enabled: CE0 (engine 4, runlist
++/// 4) and GRCE (engine 5, runlist 0 - the runlist GR itself sits on).
++pub const PMC_RESET_CE0: u32 = 1 << 6;
++pub const PMC_RESET_GRCE: u32 = 1 << 21;
++
++/// nouveau's engine reset for one engine (`nvkm_mc_reset`: `nvkm_mask(0x200, mask, 0)` ->
++/// `nvkm_mask(0x200, mask, mask)` -> read back). Clearing the engine's `NV_PMC_ENABLE` bit
++/// stops it and setting it again brings it back up, so the engine ends enabled through the
++/// sequence rather than by copying a value over.
++///
++/// hwtest 7: `0x200` ended `0xf011312c` with CE0 (bit 6) and GRCE (bit 21) held in reset
++/// while stock has both on. GRCE shares runlist 0 with GR and CUDA's GR TSG allocates its
++/// copy object on GRCE, so with it in reset the runlist-0 scheduler never completes the
++/// TSG switch - the hang this whole sequence is chasing.
++pub fn mc_reset_engine<I: Io>(io: &mut I, mask: u32) {
++    let enable = io.read32(PMC_ENABLE);
++    io.write32(PMC_ENABLE, enable & !mask);
++    let cleared = io.read32(PMC_ENABLE);
++    io.write32(PMC_ENABLE, cleared | mask);
++    let _ = io.read32(PMC_ENABLE);
++}
++
+ /// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
+ /// the bound Graphics context. Geometry (per-GPC TPC counts and `CWD_FS`) comes
+ /// from `regions` (read from hardware by the caller), not from GV100 constants.
+@@ -1052,6 +1076,14 @@ mod tests {
+         assert!(gr.writes.contains(&(PGRAPH_INTR_DISABLE, 0xffff_ffff)));
+         assert!(gr.writes.contains(&(PGRAPH_INTR_ENABLE, 0x0039_01f3)));
+         assert!(gr.writes.contains(&(FECS_HOST_INTR_ENABLE, 0x000e_0000)));
++        // Copy engines left enabled through nouveau's engine reset: CE0 (bit 6) then GRCE
++        // (bit 21), each cleared and set again from the read value.
++        assert!(gr
++            .writes
++            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_CE0)));
++        assert!(gr
++            .writes
++            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_GRCE)));
+         // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
+         assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
+         // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.
+-- 
+2.56.1
+

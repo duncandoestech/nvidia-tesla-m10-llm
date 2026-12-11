@@ -399,3 +399,11 @@ Approved and attempted 2026-11-08 (`/data/m10/ik_llama.cpp`, `d2488475`):
 - **Native build fails:** ik_llama.cpp's CPU code needs AVX2. `ggml_vec_simd_sigmoid_f32` / `ggml_vec_sigmoid_mul_f32` exist only for NEON, AVX-512 and AVX2+FMA, and `tq-lut-i8.h` also assumes AVX2. The test box's i7-3930K (Sandy Bridge) has AVX but no AVX2. A local scalar fallback for the two functions got past the first error but not `tq-lut-i8.h`.
 - **AVX2 build** (`-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON`) compiles, but `llama-bench` dies with **"Illegal instruction"** (rc 132) right after CUDA init, even with every layer on the GPU.
 - Conclusion: comparing ik_llama.cpp on the M10 needs a host CPU with AVX2 (Haswell or newer). mb8565's published M10 numbers (+16.8 % with 2 rows, etc.) remain the only ik data on this card.
+
+## Image generation: ComfyUI on one M10 GPU (2026-11-08)
+
+ComfyUI in a PyTorch 2.14 + cu126 container (its wheels still include sm_50) on GPU 3, memory-capped like the other test containers. Measured FP32 matmul: 0.69 TFLOPS per GM107.
+
+- **Needs `--disable-cuda-malloc --disable-dynamic-vram`.** With ComfyUI's defaults (cudaMallocAsync + the "aimdo" dynamic-VRAM loader), the first model load fails with `CUDA error: operation not supported`.
+- **Z-Image Turbo int8** (`z_image_turbo_int8_convrot`, 5.9 GB) + `qwen_3_4b_fp8_mixed` text encoder, 512x512, 4 steps: **19 s/step**, **80 s per image warm** (new seed, same prompt), 370 s for the very first image (model loads + text encoding). The image is clean and usable.
+- For scale, a P100 does the same model at 1024x1024, 8 steps in about 72 s, so one M10 GPU is roughly 13x slower per pixel-step. Fine for thumbnails and stills, too slow for animation at useful sizes.

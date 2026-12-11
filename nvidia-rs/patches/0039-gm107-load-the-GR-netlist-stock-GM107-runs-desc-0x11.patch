@@ -1,0 +1,53 @@
+From 3105333bcae79c94b3ea46292c936801e75a3ad5 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:19:03 -0600
+Subject: [PATCH 39/74] gm107: load the GR netlist stock GM107 runs (desc
+ 0x1147e08)
+
+Stock GM107 FECS IMEM, dumped read-only under the stock driver, is byte-identical to the
+FECS code region of netlist descriptor 0x1147e08. The 0x11482b8 netlist we loaded has
+FECS ucode that waits on a 0x122230/0x122234 handshake GM107 never answers, so the
+golden save hung. With 0x1147e08 the golden save completes (hwtest 29p).
+---
+ src/nvidia/kernel/adapter_start.rs | 7 +++++--
+ tools/extract_gv100_firmware.py    | 5 ++++-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index 3355c0a..5eacc8e 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -1623,8 +1623,11 @@ const NOTE_LEGACY_PMC_RESET: u32 = 0x4c47_000a; // 0x200 after the PFIFO/GR mc r
+ const NOTE_LEGACY_PBDMA_ENABLE: u32 = 0x4c47_000b; // 0x204 read back after writing all ones
+ const NOTE_LEGACY_PBDMA_MAP: u32 = 0x4c47_000c; // 0x2390 PBDMA0 -> runlist map
+ 
+-/// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
+-const GM10X_NETLIST: u32 = 0x114_82b8;
++/// GM107 GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
++/// Stock GM107 runs this one: its FECS code is byte-identical to FECS IMEM dumped under the
++/// stock driver. The earlier pick, 0x114_82b8, has FECS ucode that hangs on a 0x122230/34
++/// handshake GM107 never answers.
++const GM10X_NETLIST: u32 = 0x114_7e08;
+ /// Decoded netlist storage: the record declares 74,120 bytes.
+ const GM10X_NETLIST_BYTES: usize = 0x1_4000;
+ 
+diff --git a/tools/extract_gv100_firmware.py b/tools/extract_gv100_firmware.py
+index be043a9..de15c44 100644
+--- a/tools/extract_gv100_firmware.py
++++ b/tools/extract_gv100_firmware.py
+@@ -95,8 +95,11 @@ MINION_BUNDLES = (0x1143968,)
+ #              from this netlist (#245, #84). Chosen by its 32-region Maxwell layout and by
+ #              its SW_NON_CTX_LOAD matching 125 of 181 registers read live on a GM107 under
+ #              the original driver (the GM20x candidate matches 113 of 309).
++#   0x1147e08  GR netlist that stock GM107 actually runs: its FECS code region is byte-identical
++#              to FECS IMEM dumped from a GM107 under the stock driver (2026-12-04). The FECS
++#              ucode in 0x11482b8 waits on a 0x122230/0x122234 handshake GM107 never answers.
+ LEGACY_FAMILY_DIRECT = {
+-    "gm20x": (0x11482b8,),
++    "gm20x": (0x11482b8, 0x1147e08),
+ }
+ LEGACY_FAMILY_BUNDLES = {
+     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
+-- 
+2.56.1
+

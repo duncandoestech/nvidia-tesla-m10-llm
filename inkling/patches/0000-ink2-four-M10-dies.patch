@@ -1,0 +1,735 @@
+From f95d2d254677207ecb7f4280020ab2a6bb66b07c Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:08:31 -0600
+Subject: [PATCH] ink2: four M10 dies (INK2_NC=4): FF split, exchanges over
+ every card, a worker per card
+
+---
+ src/ink2_kern.cuh | 131 ++++++++++++++++++++++---------
+ src/ink2_pf.cuh   |  11 ++-
+ src/ink2_v1.cu    | 194 ++++++++++++++++++++++++++++------------------
+ 3 files changed, 221 insertions(+), 115 deletions(-)
+
+diff --git a/src/ink2_kern.cuh b/src/ink2_kern.cuh
+index e9d3c73..856a250 100644
+--- a/src/ink2_kern.cuh
++++ b/src/ink2_kern.cuh
+@@ -24,7 +24,22 @@ constexpr int RING = INK2_RING;   // window slots: rows by position modulo RING
+ #ifndef INK2_NC
+ #define INK2_NC 2
+ #endif
+-constexpr int NC = INK2_NC, NH_C = NH / NC, NKV_C = NKV / NC, QC = NH_C * HD, KVC = NKV_C * HD, FF_C = FF / NC, NV_C = NV / NC;
++constexpr int NC = INK2_NC, NH_C = NH / NC, NKV_C = NKV / NC, QC = NH_C * HD, KVC = NKV_C * HD, NV_C = NV / NC;
++// m10-4x: four cards split FF (1152 = 18 NVFP4 blocks of 64) as 5/5/4/4 blocks (320/320/256/256 columns, Megla's poc-4x FF4X=64
++// idea); every card's slice is FF_C = 320 wide, cards 2 and 3 padded with 64 zero columns (gate/up rows of zeros give h = 0 in
++// k_situ, so the padding adds exactly nothing). ff_off/ff_w: the real columns of card c.
++constexpr int FF_C = NC == 4 ? 320 : FF / NC;
++static_assert(NC != 4 || (2 * 320 + 2 * 256 == FF), "four cards: 320 + 320 + 256 + 256 = FF");
++static_assert(NC == 1 || NC == 2 || NC == 4, "one, two or four cards");
++__host__ __device__ constexpr int ff_off(int c) { return NC == 4 ? (c < 2 ? c * 320 : 640 + (c - 2) * 256) : c * FF_C; }
++__host__ __device__ constexpr int ff_w(int c) { return NC == 4 ? (c < 2 ? 320 : 256) : FF_C; }
++// m10-4x: every card's exchange buffers (this exchange's parity); the kernels write their own (card) and add the others' in card
++// order (card 0's part first), so every card holds the same bits. NC = 2 gives v1's sums exactly.
++struct XPeers {
++    float* buf[NC];
++    volatile unsigned* flag[NC];
++    unsigned long long* ll[NC];
++};
+ constexpr int KC = 128;      // keys a block of the attention (k_attn_part)
+ 
+ static void ck(cudaError_t e, const char* what, int line) {
+@@ -1246,13 +1261,22 @@ __global__ void k_xput2(const float* y, int n, float* out, volatile unsigned* fl
+     __syncthreads();
+     if (threadIdx.x == 0) *flag = seq;
+ }
+-__global__ void k_xget2(float* y, int n, const volatile float* in, const volatile unsigned* flag, const unsigned* tok, unsigned i, int card) {
++__global__ void k_xget2(float* y, int n, XPeers P, const unsigned* tok, unsigned i, int card) {   // m10-4x: every other card
+     const unsigned seq = *tok * 128u + i + 1u;
+     if (threadIdx.x == 0)
+-        while (*flag < seq) {}
++        for (int o = 0; o < NC; ++o)
++            if (o != card)
++                while (*P.flag[o] < seq) {}
+     __syncthreads();
+     __threadfence_system();
+-    for (int j = threadIdx.x; j < n; j += blockDim.x) y[j] = card == 0 ? y[j] + in[j] : in[j] + y[j];
++    for (int j = threadIdx.x; j < n; j += blockDim.x) {
++        float a = 0.0f;
++        for (int o = 0; o < NC; ++o) {
++            const float v = o == card ? y[j] : ((const volatile float*) P.buf[o])[j];
++            a = o == 0 ? v : a + v;
++        }
++        y[j] = a;
++    }
+ }
+ 
+ 
+@@ -1383,10 +1407,11 @@ template <int NBLK, int R, int WPB = 4>   // p49: WPB warps a block
+ __global__ void __launch_bounds__(32 * WPB) k_fp4_rows6(const uint8_t* __restrict__ W, size_t estride, int rows, const float* x, int ldx,
+                                                    int xbyjob, const float* escale, const EJob* jobs, float* y, int ldy, const int* perm = nullptr,
+                                                    const uint8_t* const* ET = nullptr) {   // p30: expert bases
+-    static_assert(NBLK * R == 288, "a warp's tile is 9 blocks a lane");
++    constexpr int TB = NBLK * R, KL = TB / 32;   // m10-4x: a warp's tile of TB blocks, KL a lane (288 / 9 with one or two cards, 160 / 5 with four)
++    static_assert(TB % 32 == 0 && R <= 32, "a warp's tile is a whole number of blocks a lane");
+     constexpr int COLS = NBLK * 64;
+     __shared__ float xs[NBLK * 65];
+-    __shared__ float part[WPB][288];
++    __shared__ float part[WPB][TB];
+     __shared__ float tab[16], sct[256];
+     const int jy = perm ? perm[blockIdx.y] : blockIdx.y;   // p11: blocks by expert, outputs by job
+     const EJob jb = jobs[jy];
+@@ -1402,7 +1427,7 @@ __global__ void __launch_bounds__(32 * WPB) k_fp4_rows6(const uint8_t* __restric
+     const uint8_t* codes = EB + (size_t) row0 * NBLK * 32;
+     const uint32_t* scales = (const uint32_t*) (EB + (size_t) rows * NBLK * 32) + (size_t) row0 * NBLK;
+ #pragma unroll 3
+-    for (int k = 0; k < 9; ++k) {
++    for (int k = 0; k < KL; ++k) {
+         const int gb = k * 32 + lane, bl = gb % NBLK;
+         const uint4 c0 = __ldg((const uint4*) (codes + (size_t) gb * 32)), c1 = __ldg((const uint4*) (codes + (size_t) gb * 32 + 16));
+         const uint32_t sc = __ldg(scales + gb);
+@@ -1496,10 +1521,10 @@ __global__ void __launch_bounds__(TPB) k_fp4_rows7(const uint8_t* __restrict__ W
+ // the cross-card sum, the short convolution of its result and the residual in one block: own = y (or, with ey, the routed experts'
+ // weighted sum sum_k w[k] ey[k]), written to page-locked RAM, the other card's part added (card 0's first on both), conv with the
+ // slot's state (3 inputs before), then cur += a, or (push) bpush = cur and cur = a
+-__global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float* ey, const float* topw, float* out, volatile unsigned* flag,
+-                                                    const volatile float* in, const volatile unsigned* oflag, const unsigned* tok, unsigned idx,
++__global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float* ey, const float* topw, XPeers XP, const unsigned* tok, unsigned idx,
+                                                     int card, float* st, const float* w, float k, float* cur, float* bpush) {
+     const unsigned seq = *tok * 128u + idx + 1u;
++    float* out = XP.buf[card];   // m10-4x
+     float own[3];
+ #pragma unroll
+     for (int j = 0; j < 3; ++j) {
+@@ -1517,20 +1542,26 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
+             if (NC > 1) out[i] = v;
+         }
+     }
+-    __shared__ __align__(16) float oth[NC > 1 ? N : 4];
++    __shared__ __align__(16) float oth[NC > 1 ? (NC - 1) * N : 4];   // m10-4x: the other cards' parts, in card order
+     if (NC > 1) {   // p30: one card (NC = 1) has nothing to exchange
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        *flag = seq;
+-        while (*oflag < seq) {}
++        *XP.flag[card] = seq;
++        for (int o = 0; o < NC; ++o)
++            if (o != card)
++                while (*XP.flag[o] < seq) {}
+     }
+     __syncthreads();
+     __threadfence_system();
+-    // p6e: the other card's part through shared memory, read by float4 (576 threads, one load each, all issued at once)
++    // p6e: the other cards' parts through shared memory, read by float4 (576 threads, one load a card each, all issued at once)
+     if (threadIdx.x < N / 4) {
+-        const float4 v4 = __ldcv((const float4*) (const float*) in + threadIdx.x);   // not cached: the other card wrote it
+-        *(float4*) (oth + threadIdx.x * 4) = v4;
++        for (int o = 0, q = 0; o < NC; ++o) {
++            if (o == card) continue;
++            const float4 v4 = __ldcv((const float4*) (const float*) XP.buf[o] + threadIdx.x);   // not cached: another card wrote it
++            *(float4*) (oth + (size_t) q * N + threadIdx.x * 4) = v4;
++            ++q;
++        }
+     }
+     __syncthreads();
+     }
+@@ -1538,7 +1569,12 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
+     for (int j = 0; j < 3; ++j) {
+         const int i = threadIdx.x + 1024 * j;
+         if (i >= N) continue;
+-        const float a = NC == 1 ? own[j] : card == 0 ? own[j] + oth[i] : oth[i] + own[j];
++        float a = own[j];
++        if (NC > 1)   // m10-4x: card order
++            for (int oc = 0, q = 0; oc < NC; ++oc) {
++                const float v = oc == card ? own[j] : oth[(size_t) q++ * N + i];
++                a = oc == 0 ? v : a + v;
++            }
+         const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
+         float o = 0.0f;
+         o += s0 * w[i * 4 + 0];
+@@ -2463,12 +2499,12 @@ __global__ void k_post_state(const float* k, const float* v, float* sk, float* s
+ 
+ // p52: k_xchg_conv with the exchange as single 8-byte words (value bits | sequence << 32) in page-locked RAM (INK2_XLL=1): the
+ // other card's word is polled until its sequence is this exchange's; no fence, no flag. The rest is k_xchg_conv's code
+-__global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const float* ey, const float* topw, unsigned long long* out_ll,
+-                                                       const unsigned long long* in_ll, const unsigned* tok, unsigned idx, int card,
+-                                                       float* st, const float* w, float k, float* cur, float* bpush) {
++__global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const float* ey, const float* topw, XPeers XP, const unsigned* tok,
++                                                       unsigned idx, int card, float* st, const float* w, float k, float* cur, float* bpush) {
+     const unsigned seq = *tok * 128u + idx + 1u;
+     const unsigned long long tag = (unsigned long long) seq << 32;
+-    float own[3], oth[3];
++    unsigned long long* out_ll = XP.ll[card];   // m10-4x
++    float own[3], sum[3];
+ #pragma unroll
+     for (int j = 0; j < 3; ++j) {
+         const int i = threadIdx.x + 1024 * j;
+@@ -2486,22 +2522,32 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
+         }
+     }
+ #pragma unroll
+-    for (int j = 0; j < 3; ++j) {
++    for (int j = 0; j < 3; ++j) {   // m10-4x: every card's word in card order (own: from the register)
+         const int i = threadIdx.x + 1024 * j;
+-        oth[j] = 0.0f;
++        sum[j] = 0.0f;
+         if (i < N) {
+-            unsigned long long wv;
+-            do {
+-                wv = ((const volatile unsigned long long*) in_ll)[i];
+-            } while ((unsigned) (wv >> 32) != seq);
+-            oth[j] = __uint_as_float((unsigned) wv);
++            float a = 0.0f;
++            for (int o = 0; o < NC; ++o) {
++                float v;
++                if (o == card) {
++                    v = own[j];
++                } else {
++                    unsigned long long wv;
++                    do {
++                        wv = ((const volatile unsigned long long*) XP.ll[o])[i];
++                    } while ((unsigned) (wv >> 32) != seq);
++                    v = __uint_as_float((unsigned) wv);
++                }
++                a = o == 0 ? v : a + v;
++            }
++            sum[j] = a;
+         }
+     }
+ #pragma unroll
+     for (int j = 0; j < 3; ++j) {
+         const int i = threadIdx.x + 1024 * j;
+         if (i >= N) continue;
+-        const float a = card == 0 ? own[j] + oth[j] : oth[j] + own[j];
++        const float a = sum[j];
+         const float s0 = st[i], s1 = st[N + i], s2 = st[2 * N + i];
+         float o = 0.0f;
+         o += s0 * w[i * 4 + 0];
+@@ -2522,11 +2568,11 @@ __global__ void __launch_bounds__(1024) k_xchg_conv_ll(const float* y, const flo
+ }
+ // k_xchg_conv for T rows: the exchange of T x N, then per channel the convolution over the T rows in order (state in registers), the
+ // residual (or the push) of each row; the exchanged rows go to hist (draft rollback) when given
+-__global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float* ey, const float* topw, float* out, volatile unsigned* flag,
+-                                                     const volatile float* in, const volatile unsigned* oflag, const unsigned* tok,
++__global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float* ey, const float* topw, XPeers XP, const unsigned* tok,
+                                                      unsigned idx, int card, float* st, const float* w, float k, float* cur, float* bpush,
+                                                      float* hist, int T, float* scratch) {
+     const unsigned seq = *tok * 128u + idx + 1u;
++    float* out = XP.buf[card];   // m10-4x
+     auto own = [&](int e) {   // this card's part (recomputed instead of read back from page-locked RAM)
+         if (!ey) return y[e];
+         const int t = e / N, i = e % N;
+@@ -2539,15 +2585,21 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        *flag = seq;
+-        while (*oflag < seq) {}
++        *XP.flag[card] = seq;
++        for (int o = 0; o < NC; ++o)
++            if (o != card)
++                while (*XP.flag[o] < seq) {}
+     }
+     __syncthreads();
+     __threadfence_system();
+-    // p6e: the other card's rows by float4 into scratch (the loads issued together), then the convolution reads them from L2
+-    for (int e4 = threadIdx.x; e4 < T * N / 4; e4 += 1024) {
+-        const float4 v4 = __ldcv((const float4*) (const float*) in + e4);
+-        ((float4*) scratch)[e4] = v4;
++    // p6e: the other cards' rows by float4 into scratch (the loads issued together), then the convolution reads them from L2
++    for (int o = 0, q = 0; o < NC; ++o) {
++        if (o == card) continue;
++        for (int e4 = threadIdx.x; e4 < T * N / 4; e4 += 1024) {
++            const float4 v4 = __ldcv((const float4*) (const float*) XP.buf[o] + e4);
++            ((float4*) (scratch + (size_t) q * T * N))[e4] = v4;
++        }
++        ++q;
+     }
+     __syncthreads();
+     }
+@@ -2557,7 +2609,12 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
+         for (int t = 0; t < T; ++t) {
+             const size_t e = (size_t) t * N + i;
+             const float mine = own((int) e);
+-            const float a = NC == 1 ? mine : card == 0 ? mine + scratch[e] : scratch[e] + mine;
++            float a = mine;
++            if (NC > 1)   // m10-4x: card order
++                for (int o = 0, q = 0; o < NC; ++o) {
++                    const float v = o == card ? mine : scratch[(size_t) q++ * T * N + e];
++                    a = o == 0 ? v : a + v;
++                }
+             if (hist) hist[e] = a;
+             float o = 0.0f;
+             o += s0 * w0;
+diff --git a/src/ink2_pf.cuh b/src/ink2_pf.cuh
+index 324fd7d..715f4d1 100644
+--- a/src/ink2_pf.cuh
++++ b/src/ink2_pf.cuh
+@@ -252,9 +252,16 @@ __global__ void k_sigmul(float* a, const float* g, size_t n) {   // a *= sigmoid
+     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) a[i] *= sigm(g[i]);
+ }
+-__global__ void k_add_ord(float* y, const float* other, size_t n, int card) {   // the cross-card sum, card 0's part first on both
++__global__ void k_add_ord(float* y, const float* other, size_t n, int card) {   // the cross-card sum, card 0's part first on all
++    // m10-4x: other = the other cards' parts, n each, in card order
+     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i < n) y[i] = card == 0 ? y[i] + other[i] : other[i] + y[i];
++    if (i >= n) return;
++    float a = 0.0f;
++    for (int o = 0, q = 0; o < NC; ++o) {
++        const float v = o == card ? y[i] : other[(size_t) q++ * n + i];
++        a = o == 0 ? v : a + v;
++    }
++    y[i] = a;
+ }
+ 
+ // p27: the attention's input projections of a piece by groups of rows with the same input into T [C][ldT], then each part
+diff --git a/src/ink2_v1.cu b/src/ink2_v1.cu
+index 039774c..03ffbfe 100644
+--- a/src/ink2_v1.cu
++++ b/src/ink2_v1.cu
+@@ -115,7 +115,7 @@ struct PFB {
+     cudaEvent_t evS[2], evU[2];     // p31: a staging buffer filled / free again
+     float* hbuf[2] = {};   // page-locked: this card's part of an exchange, by parity
+     cudaEvent_t ev[2];
+-    static constexpr int XS_MAX = 4;
++    static constexpr int XS_MAX = 8;   // m10-4x: was 4
+     cudaStream_t sd = nullptr, sh = nullptr;   // p19d: the exchange's copy streams (to RAM, back from RAM)
+     cudaEvent_t evp[XS_MAX], evd[2][XS_MAX], evh;   // p19d: slice made, slice in RAM (by parity), the other card's slices back
+     std::vector<int> h_cnt, h_offs;
+@@ -185,6 +185,15 @@ struct Xch {
+     float* buf[NC][2];
+     volatile unsigned* flag[NC];
+     unsigned long long* ll[NC][2] = {};   // p52: the 8-byte word buffers (INK2_XLL)
++    XPeers peers(int par) const {   // m10-4x: every card's buffers of this parity
++        XPeers P{};
++        for (int c = 0; c < NC; ++c) {
++            P.buf[c] = buf[c][par];
++            P.flag[c] = flag[c];
++            P.ll[c] = ll[c][par];
++        }
++        return P;
++    }
+ };
+ 
+ struct Engine {
+@@ -222,6 +231,7 @@ struct Engine {
+     const int att_w_min = getenv("INK2_ATT_W_MIN") ? atoi(getenv("INK2_ATT_W_MIN")) : 64;   // p61: from so many parts (64 = 4k; kodachat -0.3 % below)
+     int comb2 = getenv("INK2_COMB2") ? atoi(getenv("INK2_COMB2")) : 3;   // p57: 1 k_attn_comb2 (the parts' max and weights in parallel); p59: 3 k_attn_comb4 / comb5 from INK2_COMB4_MIN parts
+     const int comb4_min = getenv("INK2_COMB4_MIN") ? atoi(getenv("INK2_COMB4_MIN")) : 48;   // p59
++    const bool xch_skip = getenv("INK2_XCH_SKIP") && getenv("INK2_XCH_SKIP")[0] == '1';   // m10-4x: measure the reading path without its exchanges
+     int xsplit = getenv("INK2_XSPLIT") ? std::max(1, std::min(PFB::XS_MAX, atoi(getenv("INK2_XSPLIT")))) : 4;   // p19d: slices of an exchange (1: xch_pf; 22. 11.: 2 / 3 / 4 = 14k 876 / 896 / 914)   // p19b: one block a tile of 64 / 32 / 16 tokens (0: k_fp4_gemm)
+     bool pf_deq = getenv("INK2_PF_DEQ") != nullptr;  // p3c: NVFP4 experts of the reading path dequantized to f32 + cuBLAS (p3b)
+     bool catm = getenv("INK2_CATM") ? atoi(getenv("INK2_CATM")) != 0 : false;   // p27: the input projections in one call a group of rows (23. 11.: 128 tokens 322 -> 320 ms, routing ties move: off)
+@@ -314,18 +324,30 @@ struct Engine {
+     // dumps (card 0): per slot l_out, attn_out, ffn_out rows of every window
+     bool dumping = false;
+     std::vector<std::vector<float>> d_lout, d_aout, d_fout;
+-    // card 1's worker
++    // the other cards' workers (m10-4x: cards 1 .. NC - 1)
+     std::thread w1;
++    std::vector<std::thread> wn;
+     std::atomic<int> go{0}, done{0};
+     std::function<void(int)> job;
+     bool quit = false;
+ 
+     std::map<std::string, size_t> vtag[NC];   // p18: VRAM by part (INK2_VRAM_LOG=1 prints it after loading)
+-    std::string vt[2] = {"ostalo", "ostalo"};
++    std::string vt[NC];   // m10-4x: a card each (was [2]); set to "ostalo" in the constructor below
++    struct VtInit { VtInit(std::string* v) { for (int c = 0; c < NC; ++c) v[c] = "ostalo"; } } vt_init{vt};
+     void* alloc(Card& K, size_t bytes) {
+         void* p = nullptr;
+         CK(cudaSetDevice(K.dev));
+-        CK(cudaMalloc(&p, bytes));
++        {
++            cudaError_t e_ = cudaMalloc(&p, bytes);
++            if (e_ != cudaSuccess) {
++                size_t f_ = 0, t_ = 0;
++                cudaGetLastError();
++                cudaMemGetInfo(&f_, &t_);
++                std::fprintf(stderr, "M10DBG alloc fail bytes=%zu tag=%s card_vram_so_far=%zu free=%zu total=%zu err=%s\n",
++                             bytes, vt[K.c].c_str(), K.vram, f_, t_, cudaGetErrorString(e_));
++            }
++            CK(e_);
++        }
+         K.vram += bytes;
+         vtag[K.c][vt[K.c]] += bytes;
+         if (K.pf_rec) K.pf_regions.push_back({(uint8_t*) p, bytes});   // p63
+@@ -539,13 +561,14 @@ struct Engine {
+         if (gu.type == G_NVFP4) {
+             L.fp4 = true;
+             const size_t rbg = gu.row_bytes(), rbd = dn.row_bytes(), cb = (size_t) (FF_C / 64) * 36;
++            // m10-4x: card c's real columns [ff_off(c), + ff_w(c)) at the start of its FF_C slice; the rest stays zero (= 0 in NVFP4)
++            const size_t fo = (size_t) ff_off(c), fw = (size_t) ff_w(c), cbw = (fw / 64) * 36, cbo = (fo / 64) * 36;
+             std::vector<uint8_t> ig((size_t) NE * 2 * FF_C * rbg), id((size_t) NE * N * cb);
+             for (int e = 0; e < NE; ++e) {
+                 for (int h = 0; h < 2; ++h)
+-                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gu.data + ((size_t) e * 2 * FF + h * FF + c * FF_C) * rbg,
+-                                (size_t) FF_C * rbg);
++                    std::memcpy(&ig[((size_t) e * 2 * FF_C + h * FF_C) * rbg], gu.data + ((size_t) e * 2 * FF + h * FF + fo) * rbg, fw * rbg);
+                 for (int r = 0; r < N; ++r)
+-                    std::memcpy(&id[((size_t) e * N + r) * cb], dn.data + ((size_t) e * N + r) * rbd + (size_t) c * cb, cb);
++                    std::memcpy(&id[((size_t) e * N + r) * cb], dn.data + ((size_t) e * N + r) * rbd + cbo, cbw);
+             }
+             hg.resize(ig.size());
+             fp4_to_planar(ig.data(), hg.data(), (size_t) 2 * FF_C, N / 64, NE);
+@@ -556,6 +579,7 @@ struct Engine {
+             L.gu_s = f32(K, b + "ffn_gate_up_exps.scale");
+             L.dn_s = f32(K, b + "ffn_down_exps.scale");
+         } else if (gu.type == G_Q8_0 && q8fp4) {   // p35 (lossy): requantized to NVFP4, then as an NVFP4 layer
++            if (NC == 4) throw std::runtime_error("INK2_1C_Q8_FP4: not with four cards");   // m10-4x
+             L.fp4 = true;
+             const size_t rbg = gu.row_bytes(), rbd = dn.row_bytes();
+             const size_t cg = (size_t) 2 * FF_C * (N / 64) * 36, cd = (size_t) N * (FF_C / 64) * 36;
+@@ -604,14 +628,15 @@ struct Engine {
+             const size_t gq = (size_t) 2 * FF_C * N, dq = (size_t) N * FF_C;
+             gb = gq + (size_t) 2 * FF_C * (N / 32) * 2;
+             db = dq + (size_t) N * (FF_C / 32) * 2;
+-            hg.resize((size_t) NE * gb);
+-            hd.resize((size_t) NE * db);
++            hg.assign((size_t) NE * gb, 0);   // m10-4x: zeros past the card's real columns (scale 0, values 0)
++            hd.assign((size_t) NE * db, 0);
++            const int fo = ff_off(c), fw = ff_w(c);
+             for (int e = 0; e < NE; ++e) {
+                 uint8_t* qg = &hg[(size_t) e * gb];
+                 uint8_t* dg = qg + gq;
+                 for (int h = 0; h < 2; ++h)
+-                    for (int r = 0; r < FF_C; ++r) {
+-                        const uint8_t* src = gu.data + ((size_t) e * 2 * FF + h * FF + c * FF_C + r) * rbg;
++                    for (int r = 0; r < fw; ++r) {
++                        const uint8_t* src = gu.data + ((size_t) e * 2 * FF + h * FF + fo + r) * rbg;
+                         const size_t row = (size_t) h * FF_C + r;
+                         for (int bb = 0; bb < N / 32; ++bb) {
+                             std::memcpy(dg + (row * (N / 32) + bb) * 2, src + bb * 34, 2);
+@@ -621,8 +646,8 @@ struct Engine {
+                 uint8_t* qd = &hd[(size_t) e * db];
+                 uint8_t* dd = qd + dq;
+                 for (int r = 0; r < N; ++r) {
+-                    const uint8_t* src = dn.data + ((size_t) e * N + r) * rbd + (size_t) (c * FF_C / 32) * 34;
+-                    for (int bb = 0; bb < FF_C / 32; ++bb) {
++                    const uint8_t* src = dn.data + ((size_t) e * N + r) * rbd + (size_t) (fo / 32) * 34;
++                    for (int bb = 0; bb < fw / 32; ++bb) {
+                         std::memcpy(dd + ((size_t) r * (FF_C / 32) + bb) * 2, src + bb * 34, 2);
+                         std::memcpy(qd + (size_t) r * FF_C + bb * 32, src + bb * 34 + 2, 32);
+                     }
+@@ -833,9 +858,10 @@ struct Engine {
+             f(0);
+             return;
+         }
+-        std::thread t([&]() { f(NC - 1); });
++        std::vector<std::thread> t;   // m10-4x: a thread for each card but card 0
++        for (int c = 1; c < NC; ++c) t.emplace_back([&f, c]() { f(c); });
+         f(0);
+-        t.join();
++        for (auto& x : t) x.join();
+     }
+ 
+     void load_card(Card& K) {
+@@ -988,7 +1014,7 @@ struct Engine {
+         K.ab = dev(K, TN);
+         K.A = dev(K, TN);
+         K.F = dev(K, TN);
+-        K.F2 = dev(K, TN);
++        K.F2 = dev(K, TN * (NC > 2 ? NC - 1 : 1));   // m10-4x: k_xchg_convT's scratch holds every other card's rows
+         K.FN = dev(K, TN);
+         K.lg = dev(K, (size_t) MAXT * NE);
+         K.topw = dev(K, (size_t) MAXT * TOPK);
+@@ -1041,7 +1067,7 @@ struct Engine {
+         if (tok->type != G_Q8_0) throw std::runtime_error("token_embd is not Q8_0");
+         int ndev = 0;
+         CK(cudaGetDeviceCount(&ndev));
+-        if (ndev < NC) throw std::runtime_error("needs two cards");
++        if (ndev < NC) throw std::runtime_error("needs " + std::to_string(NC) + " cards");
+         for (int c = 0; c < NC; ++c) {
+             cards[c].dev = c;
+             cards[c].c = c;
+@@ -1165,24 +1191,27 @@ struct Engine {
+                          kv8_rot, kv8_part, cards[0].P.S == cards[0].part ? "v K.part" : "svoj", cards[0].P.shared ? "v Xg/EY/GU" : "svoji");
+         std::fprintf(stderr, "ink2_v1: naloženo v %.1f s, VRAM %.2f / %.2f GiB, ctx %d, kos branja %d\n", now_s() - t0,
+                      cards[0].vram / 1073741824.0, cards[NC - 1].vram / 1073741824.0, ctx, pf_min < (1 << 30) ? pfc : 0);
+-        if (NC > 1) w1 = std::thread([this]() {   // p30: one card needs no worker
+-            CK(cudaSetDevice(cards[NC - 1].dev));
+-            int seen = 0;
+-            for (;;) {
+-                while (go.load(std::memory_order_acquire) == seen) std::this_thread::yield();
+-                seen = go.load();
+-                if (quit) return;
+-                job(1);
+-                done.fetch_add(1, std::memory_order_release);
+-            }
+-        });
++        for (int wc = 1; wc < NC; ++wc)   // p30: one card needs no worker; m10-4x: a worker a card
++            wn.emplace_back([this, wc]() {
++                CK(cudaSetDevice(cards[wc].dev));
++                int seen = 0;
++                for (;;) {
++                    while (go.load(std::memory_order_acquire) == seen) std::this_thread::yield();
++                    seen = go.load();
++                    if (quit) return;
++                    job(wc);
++                    done.fetch_add(1, std::memory_order_release);
++                }
++            });
+     }
+     ~Engine() {
+         quit = true;
+         go.fetch_add(1);
+         if (w1.joinable()) w1.join();
++        for (auto& t : wn)
++            if (t.joinable()) t.join();
+     }
+-    void both(std::function<void(int)> f) {   // f(0) here and f(1) on card 1's thread, at the same time
++    void both(std::function<void(int)> f) {   // f(0) here and f(c) on card c's thread, all at the same time
+         if (NC == 1) {   // p30
+             CK(cudaSetDevice(cards[0].dev));
+             f(0);
+@@ -1193,7 +1222,7 @@ struct Engine {
+         go.fetch_add(1, std::memory_order_release);
+         CK(cudaSetDevice(cards[0].dev));
+         f(0);
+-        while (done.load(std::memory_order_acquire) == d) std::this_thread::yield();
++        while (done.load(std::memory_order_acquire) - d < NC - 1) std::this_thread::yield();   // m10-4x: every worker
+     }
+ 
+     // ------------------------------------------------------------------------------------------------ the card's program
+@@ -1281,9 +1310,9 @@ struct Engine {
+     void xch(Card& K, float* y, int n) {   // p4c: sequence numbers from the card's forward counter (dtok)
+         if (NC == 1) return;   // p30
+         const unsigned i = K.xidx++;
+-        const int par = i & 1, c = K.c, oc = NC > 1 ? 1 - c : c;
++        const int par = i & 1, c = K.c;
+         k_xput2<<<1, 1024, 0, K.st>>>(y, n, X.buf[c][par], X.flag[c], K.dtok, i);
+-        k_xget2<<<1, 1024, 0, K.st>>>(y, n, X.buf[oc][par], X.flag[oc], K.dtok, i, c);
++        k_xget2<<<1, 1024, 0, K.st>>>(y, n, X.peers(par), K.dtok, i, c);   // m10-4x
+     }
+     void control(Card& K, const LW& L, int j, const float* x, const float* m, float* out, int T) {
+         if (fuse && !stare && !dumping) {   // p4e: the rms of x and m inside the down projection (p6b: T rows)
+@@ -1325,7 +1354,7 @@ struct Engine {
+ 
+     void layer(Card& K, int p, int slot, bool loop, int T, int nparts) {
+         const LW& L = K.L[p];
+-        const int c = K.c, T_N = T * N, oc = NC > 1 ? 1 - c : c;   // p30: oc = the other card (one card: itself, never read)
++        const int c = K.c, T_N = T * N;   // m10-4x: the exchanges take every card's buffers (X.peers)
+         const float* xin[3] = {K.cur, K.cur, K.cur};
+         const int f2 = fuse && !stare && !dumping ? fuse2 : 0;   // p22: ink2_fuse.cuh's merged launches (a mask)
+         if ((f2 & 1) && L.attn_rq && loop) {   // p22: the layer's depth mix and the loop messages' in one launch
+@@ -1616,14 +1645,14 @@ struct Engine {
+             const unsigned xi = K.xidx++;
+             const int par = xi & 1;
+             if (T > 1)
+-                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi,
++                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi,
+                                                    c, K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
+                                                    ip % BLK == 0 ? K.B[K.nb++] : nullptr, hk ? hk + (size_t) 2 * MAXT * KVC : nullptr, T, K.F2);
+             else if (xll && NC > 1)   // p52
+-                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.ll[c][par], X.ll[oc][par], K.dtok, xi, c, K.sa[slot], L.a_pconv,
++                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi, c, K.sa[slot], L.a_pconv,
+                                                      1.0f / sqrtf(NCONV + 1.0f), K.cur, ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+             else
+-            k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi, c,
++            k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi, c,
+                                               K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
+                                               ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+         } else {
+@@ -1680,7 +1709,7 @@ struct Engine {
+             k_fp4_mt<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
+                                                                          K.mjobs, K.nmjobs, K.GU, 2 * FF_C);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
+-            k_fp4_mt<9, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
++            k_fp4_mt<NC == 1 ? 9 : FF_C / 64, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
+                                                                   K.nmjobs, K.EY, N);
+         } else if (L.fp4 && !ilv) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles
+             if (r7tpb == 64) k_fp4_rows7<36, 4, 64><<<dim3(2 * FF_C / 16, nj), 64, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+@@ -1690,7 +1719,7 @@ struct Engine {
+             else k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+                                                                             L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
+-            constexpr int DNB = FF_C / 64, DNR = 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one)
++            constexpr int DNB = FF_C / 64, DNR = NC == 4 ? 32 : 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one; m10-4x: 5 x 32 with four)
+             if (r6wpb == 1) k_fp4_rows6<DNB, DNR, 1><<<dim3(N / DNR, nj), 32, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                           K.EY, N, perm, L.dn_t);
+             else if (r6wpb == 2) k_fp4_rows6<DNB, DNR, 2><<<dim3(N / (2 * DNR), nj), 64, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+@@ -1727,14 +1756,14 @@ struct Engine {
+             const int par = xi & 1;
+             if (T > 1) k_moe_sum<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.EY, K.topw, K.MO, T);   // p6e: the experts' sum in parallel
+             if (T > 1)
+-                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.MO, nullptr, nullptr, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi,
++                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.MO, nullptr, nullptr, X.peers(par), K.dtok, xi,
+                                                    c, K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr,
+                                                    hk ? hk + (size_t) 2 * MAXT * KVC + (size_t) MAXT * N : nullptr, T, K.F2);
+             else if (xll && NC > 1)   // p52
+-                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.ll[c][par], X.ll[oc][par], K.dtok, xi, c, K.sf[slot], L.f_pconv,
++                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par), K.dtok, xi, c, K.sf[slot], L.f_pconv,
+                                                      1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
+             else
+-            k_xchg_conv<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.buf[c][par], X.flag[c], X.buf[oc][par], X.flag[oc], K.dtok, xi, c,
++            k_xchg_conv<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par), K.dtok, xi, c,
+                                               K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
+         } else {
+             k_moe_sum<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.EY, K.topw, K.MO, T);
+@@ -1945,14 +1974,14 @@ struct Engine {
+         for (int i = 1; i <= k; ++i) {
+             for (int c = 0; c < NC; ++c) h_prev_pinned[c] = prev;
+             both([&](int c) { ds_step(c, i, prev); });
+-            const int t0 = dvmap[0].empty() ? h_ami_pinned[0] : dvmap[0][h_ami_pinned[0]];   // p13: card 0's ids are the smaller
+-            const int c1 = NC - 1;   // p30: one card is also the last card
+-            const int t1 = dvmap[c1].empty() ? h_ami_pinned[c1] + c1 * NV_C : dvmap[c1][h_ami_pinned[c1]];
+-            prev = h_amv_pinned[0] >= h_amv_pinned[c1] ? t0 : t1;   // the first maximum: card 0's tokens come first
+-            if (ds_pmin > 0.0f) {   // p12: p(top) = 1 / sum over both cards (each card's sum is relative to its own max)
+-                const float m0 = softcap * tanhf(h_amv_pinned[0] / softcap), m1 = softcap * tanhf(h_amv_pinned[c1] / softcap);
+-                const float m = std::max(m0, m1);
+-                const float tot = h_ams_pinned[0] * expf(m0 - m) + (NC > 1 ? h_ams_pinned[c1] * expf(m1 - m) : 0.0f);
++            int bc = 0;   // m10-4x: the first maximum in card order (p13: lower cards' ids are the smaller)
++            for (int c = 1; c < NC; ++c)
++                if (h_amv_pinned[c] > h_amv_pinned[bc]) bc = c;
++            prev = dvmap[bc].empty() ? h_ami_pinned[bc] + bc * NV_C : dvmap[bc][h_ami_pinned[bc]];
++            if (ds_pmin > 0.0f) {   // p12: p(top) = 1 / sum over the cards (each card's sum is relative to its own max)
++                float mc[NC], m = -INFINITY, tot = 0.0f;
++                for (int c = 0; c < NC; ++c) m = std::max(m, mc[c] = softcap * tanhf(h_amv_pinned[c] / softcap));
++                for (int c = 0; c < NC; ++c) tot += h_ams_pinned[c] * expf(mc[c] - m);
+                 if (1.0f / tot < ds_pmin) break;
+             }
+             d.push_back(prev);
+@@ -2005,7 +2034,7 @@ struct Engine {
+         vt[K.c] = "risar";
+         D2W& D = K.D2;
+         GgufMin* G = dsg;
+-        if (pf_min < (1 << 30) && K.L[5].cat.rows < N) throw std::runtime_error("DFlash 2: P.Wf holds no 2304 x 2304 block of fc");
++        if (pf_min < (1 << 30) && std::max(K.L[5].cat.rows, N) < N) throw std::runtime_error("DFlash 2: P.Wf holds no 2304 x 2304 block of fc");
+         D.fc = q8(K, "fc.weight", 0, -1, 0, -1, G);
+         D.selh = q8(K, "selector_hidden.weight", 0, -1, 0, -1, G);
+         D.hnorm = f32(K, "enc.output_norm.weight", 0, 0, G);
+@@ -2208,12 +2237,16 @@ struct Engine {
+         for (int e = 0; e < k; ++e) {
+             float u[D2K];
+             int id[D2K];
+-            const float *v0 = h_d2v + e * D2K, *v1 = h_d2v + (size_t) (NC - 1) * DBLK * D2K + e * D2K;
+-            const int *i0 = h_d2i + e * D2K, *i1 = h_d2i + (size_t) (NC - 1) * DBLK * D2K + e * D2K;
+-            for (int n = 0, a = 0, b = 0; n < D2K; ++n) {
+-                const bool first = NC == 1 || b >= D2K || (a < D2K && v0[a] >= v1[b]);
+-                u[n] = first ? v0[a] : v1[b];
+-                id[n] = first ? i0[a++] : i1[b++];
++            int pos[NC] = {};   // m10-4x: NC sorted lists merged; equal values: the lower card first (as v1's two-list merge)
++            for (int n = 0; n < D2K; ++n) {
++                int bc = -1;
++                for (int c = 0; c < NC; ++c) {
++                    if (pos[c] >= D2K) continue;
++                    const float v = h_d2v[(size_t) c * DBLK * D2K + e * D2K + pos[c]];
++                    if (bc < 0 || v > h_d2v[(size_t) bc * DBLK * D2K + e * D2K + pos[bc]]) bc = c;
++                }
++                u[n] = h_d2v[(size_t) bc * DBLK * D2K + e * D2K + pos[bc]];
++                id[n] = h_d2i[(size_t) bc * DBLK * D2K + e * D2K + pos[bc]++];
+             }
+             float ag[D2R];
+             const uint16_t* ar = d2_A + (size_t) prev * D2R;
+@@ -2333,13 +2366,13 @@ struct Engine {
+         P.topw = dev(K, C * TOPK);
+         P.MO = dev(K, CN);
+         P.tau = dev(K, C);
+-        P.tmp = dev(K, CN);
++        P.tmp = dev(K, CN * (NC > 2 ? NC - 1 : 1));   // m10-4x: the other cards' parts in card order
+         P.hx1 = dev(K, N);
+         P.Xg = dev(K, CN * TOPK);
+         P.GU = dev(K, C * TOPK * 2 * FF_C);
+         P.HH = dev(K, C * TOPK * FF_C);
+         P.EY = dev(K, NC == 1 ? std::max(CN * TOPK, C * NH_C * (EXT + 1)) : CN * TOPK);   // p33: R.B fits with one card
+-        P.Wf = dev(K, (size_t) K.L[5].cat.rows * N);   // a full layer's concatenated matrix is the largest
++        P.Wf = dev(K, (size_t) std::max(K.L[5].cat.rows, N) * N);   // a full layer's concatenated matrix is the largest (m10-4x: at least N x N, DFlash 2's fc block)
+         P.Wo = dev(K, (size_t) N * QC);
+         if (pf_deq || !q8g || catm) {   // p30: only the paths that use them (510 MB with one card)
+             P.Egu = dev(K, (size_t) EB * 2 * FF_C * N);
+@@ -2443,7 +2476,7 @@ struct Engine {
+         k_q8s_f32<<<(unsigned) ((n16 + 255) / 256), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, out);
+     }
+     void xch_pf(Card& K, float* y, size_t n) {   // through page-locked RAM by the copy engines; host-side order by pf_rec
+-        if (NC == 1) return;   // p30
++        if (NC == 1 || xch_skip) return;   // p30; m10-4x: INK2_XCH_SKIP=1 (timing only, wrong output)
+         PFB& P = K.P;
+         const int c = K.c;
+         const unsigned sq = P.seq++;
+@@ -2451,10 +2484,13 @@ struct Engine {
+         CK(cudaMemcpyAsync(P.hbuf[par], y, n * 4, cudaMemcpyDeviceToHost, K.st));
+         CK(cudaEventRecord(P.ev[par], K.st));
+         pf_rec[c].store(sq, std::memory_order_release);
+-        while (pf_rec[1 - c].load(std::memory_order_acquire) < sq) std::this_thread::yield();
+-        PFB& O = cards[1 - c].P;
+-        CK(cudaStreamWaitEvent(K.st, O.ev[par], 0));
+-        CK(cudaMemcpyAsync(P.tmp, O.hbuf[par], n * 4, cudaMemcpyHostToDevice, K.st));
++        for (int o = 0, q = 0; o < NC; ++o) {   // m10-4x: every other card's part, in card order
++            if (o == c) continue;
++            while (pf_rec[o].load(std::memory_order_acquire) < sq) std::this_thread::yield();
++            PFB& O = cards[o].P;
++            CK(cudaStreamWaitEvent(K.st, O.ev[par], 0));
++            CK(cudaMemcpyAsync(P.tmp + (size_t) q++ * n, O.hbuf[par], n * 4, cudaMemcpyHostToDevice, K.st));
++        }
+         k_add_ord<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(y, P.tmp, n, c);
+     }
+     // p19d: an exchange whose C rows are made in xsplit slices by make(r0, r1) on K.st: each slice goes to RAM on the copy stream
+@@ -2463,7 +2499,7 @@ struct Engine {
+     // exchange's first slice (so tmp is free: K.st has added the last exchange by then); the other card overwrites the RAM buffer
+     // of this parity only after it has added what it read from it (its K.st waits for its sh), as with xch_pf
+     template <class F> void xch_pf2(Card& K, float* y, int C, F make) {
+-        if (NC == 1) {   // p30: nothing to exchange
++        if (NC == 1 || xch_skip) {   // p30: nothing to exchange; m10-4x: INK2_XCH_SKIP=1 (timing only, wrong output)
+             make(0, C);
+             return;
+         }
+@@ -2482,20 +2518,24 @@ struct Engine {
+             r0 = r1;
+         }
+         pf_rec[c].store(sq, std::memory_order_release);
+-        while (pf_rec[1 - c].load(std::memory_order_acquire) < sq) std::this_thread::yield();
+-        PFB& O = cards[1 - c].P;
++        const size_t n = (size_t) C * N;
+         CK(cudaStreamWaitEvent(P.sh, P.evp[0], 0));
+-        for (int s = 0, r0 = 0; s < ns; ++s) {
+-            const int r1 = C * (s + 1) / ns;
+-            CK(cudaStreamWaitEvent(P.sh, O.evd[par][s], 0));
+-            if (r1 > r0)
+-                CK(cudaMemcpyAsync(P.tmp + (size_t) r0 * N, O.hbuf[par] + (size_t) r0 * N, (size_t) (r1 - r0) * N * 4, cudaMemcpyHostToDevice, P.sh));
+-            r0 = r1;
++        for (int o = 0, q = 0; o < NC; ++o) {   // m10-4x: every other card's slices, in card order
++            if (o == c) continue;
++            while (pf_rec[o].load(std::memory_order_acquire) < sq) std::this_thread::yield();
++            PFB& O = cards[o].P;
++            float* tq = P.tmp + (size_t) q++ * n;
++            for (int s = 0, r0 = 0; s < ns; ++s) {
++                const int r1 = C * (s + 1) / ns;
++                CK(cudaStreamWaitEvent(P.sh, O.evd[par][s], 0));
++                if (r1 > r0)
++                    CK(cudaMemcpyAsync(tq + (size_t) r0 * N, O.hbuf[par] + (size_t) r0 * N, (size_t) (r1 - r0) * N * 4, cudaMemcpyHostToDevice, P.sh));
++                r0 = r1;
++            }
+         }
+         CK(cudaEventRecord(P.evh, P.sh));
+         CK(cudaStreamWaitEvent(K.st, P.evh, 0));
+         CK(cudaStreamWaitEvent(K.st, P.evd[par][ns - 1], 0));   // our own slices are out before the sum overwrites y
+-        const size_t n = (size_t) C * N;
+         k_add_ord<<<(unsigned) ((n + 255) / 256), 256, 0, K.st>>>(y, P.tmp, n, c);
+     }
+     // zip (INK2_PF_ZIP): chunk 0 keeps the reading path's own buffers, the later chunks get copies of the ones that live across
+@@ -3764,8 +3804,10 @@ struct Engine {
+     }
+     int amax_row(int r) const {
+         if (!dev_amax || want_logits) return argmax(h_logits + (size_t) r * NV);
+-        const float v0 = h_amv2[r], v1 = NC > 1 ? h_amv2[MAXT + r] : -INFINITY;
+-        return (NC == 1 || v0 >= v1) ? h_ami2[r] : h_ami2[MAXT + r] + NV_C;
++        int bc = 0;   // m10-4x: the first maximum in card order (card c's ids from c * NV_C)
++        for (int c = 1; c < NC; ++c)
++            if (h_amv2[(size_t) c * MAXT + r] > h_amv2[(size_t) bc * MAXT + r]) bc = c;
++        return h_ami2[(size_t) bc * MAXT + r] + bc * NV_C;
+     }
+ };
+ 
+@@ -4120,7 +4162,7 @@ static int serve(Engine& e, const std::string& path, int eos) {
+             g_lhall = json_int(req, "lhall", 0) != 0;
+             {   // p36: sampling (temp_milli 0 = greedy)
+                 const long long tm = json_int(req, "temp_milli", 0);
+-                e.s_invT = tm > 0 ? 1000.0f / (float) tm : 0.0f;
++                e.s_invT = tm > 0 && NC <= 2 ? 1000.0f / (float) tm : 0.0f;   // m10-4x: sampling is two-card code; four cards write greedy
+                 e.s_seed = (unsigned long long) json_int(req, "seed", 0);
+                 const long long mp = json_int(req, "minp_milli", 0);   // p76
+                 e.s_lnminp = tm > 0 && mp > 0 && mp < 1000 ? logf((float) mp / 1000.0f) : 0.0f;
+-- 
+2.56.1
+

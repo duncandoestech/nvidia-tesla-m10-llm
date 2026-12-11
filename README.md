@@ -32,6 +32,17 @@ The patch is [patches/m10-mmvq-tunables.patch](patches/m10-mmvq-tunables.patch) 
 -DCMAKE_CUDA_FLAGS='-DM10_NW1=1 -DM10_RPB1=4 -DM10_NWB=1 -DM10_RPBB=4 -DM10_VMAD -DM10_MOE_NOSPILL'   # add -DM10_GRAPHS for dense models
 ```
 
+## An open driver, and Inkling on all four dies (2026-12)
+
+- **[nvidia-rs/](nvidia-rs/README.md):** the open Rust replacement for `nvidia.ko`
+  ([QuixiAI/nvdriver](https://github.com/QuixiAI/nvdriver)) brought up on the M10: CUDA on all
+  four GM107 dies, core clocks above the stock cap, per-die temperature / clock / busy readouts,
+  and a temperature governor (`nvidia-rs/tools/`). llama.cpp Qwen3.6-35B-A3B on four dies at
+  stock clocks: prefill 78.0 | decode 14.5 t/s (stock driver 85.3 | 15.6).
+- **[inkling/](inkling/README.md):** Inkling 2 Mini split over the four dies and tuned for them:
+  prefill 128.9 t/s (30k-token prompt) | decode 22.6-22.8 t/s, from 17.8 (+28 %), with greedy
+  output identical to one die.
+
 ## Four GPUs, four jobs
 
 Each GPU runs one small model as its own OpenAI-compatible server (`evals/layout.sh`):
@@ -55,6 +66,8 @@ A larger agent ([Hermes Agent](https://github.com/NousResearch/hermes-agent) on 
 - `experiments/dp4a/`: SASS comparison of dp4a emulations on sm_50
 - `results/`: raw llama-bench JSONL, nvidia-smi logs, eval outputs (`roles/`), agent delegation reports (`delegation/`)
 - `logs/`: phase logs
+- `nvidia-rs/`: the open Rust driver on the M10 (results, monitoring and governor tools)
+- `inkling/`: Inkling 2 Mini on four dies (results only)
 
 ## Reproducing
 

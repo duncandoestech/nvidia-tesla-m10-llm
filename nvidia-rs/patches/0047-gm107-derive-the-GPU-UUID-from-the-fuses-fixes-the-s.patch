@@ -1,0 +1,75 @@
+From 6c87ac13f52fa60f769a330102df42fc03218af5 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:20:00 -0600
+Subject: [PATCH 47/74] gm107: derive the GPU UUID from the fuses (fixes the
+ second die in one VM)
+
+The legacy activation never set facts.uuid. GID_INFO then answered a synthetic UUID
+while the UVM node looked GPUs up by facts.uuid (all zero), so every lookup missed and
+fell back to minor 0: a process on the second die got its page-table root allocated
+and written on the first die, and its channel instance blocks landed on top of that
+VRAM on its own die. Channels stayed PENDING and CUDA hung (hwtest 29bm-29br).
+
+Compute the UUID from the fuses as the GV100 path does; stock GM107 reads the same
+registers (0x2125c..0x21274, 0x0, 0xa00) and the result matches the stock UUIDs.
+All four M10 dies now pass in one guest, alone and concurrently (hwtest 29bs-29bu).
+---
+ reports/kernel-module-codegen-validation.json |  4 +--
+ src/nvidia/kernel/rmapi_node.rs               | 26 +++++++++++++++++++
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 46c9c12..37c1a4b 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "2403f6905a8826f19c760c152cbcf40140b6c1c388c305eb27ea873a994c49d6",
+-  "module_sha256": "eaa7497f1ebc9400dae12cd7601493cf5659b45c9770c83ff4c9077799aa3d5c",
++  "object_sha256": "cc578740124bdb9169b16b386810b7172e93204656b84b10586d6fe1a5f4ec3c",
++  "module_sha256": "d596a92344f830d978b132dc8f7d4e3ec4d60aa9958607aa77ffbd57ad6261d6",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 27ec4a0..76eafaa 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -910,6 +910,32 @@ pub(crate) unsafe fn activate_legacy_runtime(
+         let mut legacy_uuid = [0u8; 16];
+         let mut legacy_pci_dev_id = 0u32;
+         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
++            // 29bs: the legacy path never set the UUID, so GID_INFO answered a synthetic one
++            // while the UVM node looked GPUs up by `facts.uuid` (all zero): every lookup
++            // missed and fell back to minor 0, building the second die's page tables on the
++            // first die. Derive it from the fuses as the GV100 path does; stock GM107 reads
++            // the same registers (0x2125c..0x21274, 0x0, 0xa00).
++            if facts.uuid == [0u8; 16] {
++                unsafe extern "C" {
++                    fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
++                }
++                let rd = |off: u64| -> u32 {
++                    let mut v = 0u32;
++                    let _ = nv_rs_pci_read32(pci, off, &mut v);
++                    v
++                };
++                facts.uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
++                    rd(0x2_125c),
++                    rd(0x2_1260),
++                    rd(0x2_1264),
++                    rd(0x2_1268),
++                    rd(0x2_126c),
++                    rd(0x2_1270),
++                    rd(0x2_1274),
++                    rd(0x0),
++                    rd(0xa00),
++                );
++            }
+             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                 // VRAM [0, 1 MiB) holds the RM-owned BAR1 USERD slots (chid * 512).
+                 base: 0x10_0000,
+-- 
+2.56.1
+

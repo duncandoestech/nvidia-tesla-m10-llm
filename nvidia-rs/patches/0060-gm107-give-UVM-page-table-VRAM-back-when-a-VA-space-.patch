@@ -1,0 +1,302 @@
+From 5fb8b7b1dbcaf8f5df889e99fbc2f0ffbc428442 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:17:42 -0600
+Subject: [PATCH 60/74] gm107: give UVM page-table VRAM back when a VA space is
+ destroyed
+
+The engine's VRAM window (the top 512 MiB of a GM107 die) was a bump allocator that never
+freed. UVM's Maxwell page-table tree lives there (16 KiB root, 256 KiB small tables), and
+PageTree::destroy kept those pages for good: every CUDA process leaked ~1.6 MiB a die and
+every 4-die Inkling 2 Mini run ~32-48 MiB a die, so after about ten runs the window would
+run out and channel and page-table allocations would fail.
+
+- PageTree::destroy hands the Maxwell VRAM pages back (uvm_hw_tree_free_page) and asks for a
+  release (uvm_hw_tree_release).
+- LiveEngine keeps the handed-back blocks in vram_holes. A block is held while a bound
+  channel may still walk its page directory: PCCSR_CHANNEL_INST (0x800000 + 8 * chid) bound
+  bit, target and address, and the PDB words at instance +0x200. Once none does, the blocks
+  are freed with one TLB invalidate (all VA, all PDB), so a reused table carries no cached
+  translation. alloc_vram takes an exact-size free block before moving the cursor, and
+  releases held blocks when none fits.
+- The table is cleared with the cursor on (re)activation.
+
+Hardware (4 dies, gm107_mclk=1, cursor notes in a test build): 20 CUDA processes and 3
+Inkling runs leave the cursor where the first run put it (before: -24 MiB and -32..48 MiB a
+run); at teardown dies 04-06 still had channels bound and their tables were released at the
+next run's first allocation. Inkling text identical to the 1-die engine on all three runs.
+---
+ reports/kernel-module-codegen-validation.json |   6 +-
+ src/nvidia/kernel/rmapi_engine.rs             | 111 ++++++++++++++++++
+ src/nvidia/kernel/rmapi_node.rs               |  20 ++++
+ src/nvidia/kernel/uvm_node.rs                 |  17 ++-
+ 4 files changed, 149 insertions(+), 5 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 5922e61..84387f9 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -22,7 +22,7 @@
+   },
+   "largest_conservative_function_stack_bytes": 1000,
+   "ibt_gate_enforced": true,
+-  "functions_without_endbr": 3546,
++  "functions_without_endbr": 3554,
+   "endbr64_at_every_function_entry_informational": false,
+   "data_relocations_to_code": 227,
+   "data_relocation_targets_without_endbr": 0,
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "54fc03383eb857c08c2388138b7959a6252a2e5df89418169e0d9ed97f03360e",
+-  "module_sha256": "9cdb8d87da9a2e66f5b6a39936e7b1bb1dbb50eec43f0ceed18384a943a00815",
++  "object_sha256": "0c79d88a2195dc116cf765b9a13e4b6a2a3016a0f9c0c7fe2fe2fb4f0e0b1962",
++  "module_sha256": "e92c512b9905e0aa771c0045d960bd2ea04754acab41d81a8c3236825c38b140",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 106af10..a290084 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -156,6 +156,15 @@ pub fn gm107_netlist_ref() -> Option<&'static [u8]> {
+     }
+ }
+ 
++/// A block of the engine's VRAM window that was handed back: free when `root` is 0, held
++/// while a bound channel may still walk page directory `root`; `bytes == 0` is an empty slot.
++#[derive(Clone, Copy)]
++pub struct VramHole {
++    addr: u64,
++    bytes: u64,
++    root: u64,
++}
++
+ /// hwtest 29: GM107 PMU image handoff. adapter_start decodes descriptor 0x114f638
+ /// (bundle 0x11437b8 tag 0x23, 0x1d700 B, the "GM20x PMU LS" image stock boots
+ /// non-secure on GM107) from gm20x.fw after the FECS ctxsw boot; `run_gm107_golden`
+@@ -917,6 +926,9 @@ pub struct LiveEngine {
+     pub used_runlists: u32,
+     pub tracked_tsgs: KernelVec<TsgTrack>,
+     pub tracked_channels: KernelVec<u32>,
++    /// Blocks of the VRAM window handed back (UVM tree pages of a destroyed VA space):
++    /// reused by `alloc_vram` before the cursor moves down. See [`VramHole`].
++    pub vram_holes: KernelVec<VramHole>,
+     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
+     pub irq_servicer: StormGuardedServicer,
+     pub irq_armed: bool,
+@@ -1001,6 +1013,7 @@ impl LiveEngine {
+             used_runlists: 0,
+             tracked_tsgs: KernelVec::new(),
+             tracked_channels: KernelVec::new(),
++            vram_holes: KernelVec::new(),
+             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
+             irq_armed: false,
+             irq_handle: core::ptr::null_mut(),
+@@ -1064,6 +1077,7 @@ impl LiveEngine {
+         self.tsg_gr_ctxs.clear_and_free();
+         self.tracked_tsgs.clear_and_free();
+         self.tracked_channels.clear_and_free();
++        self.vram_holes.clear_and_free();
+         for rl in self.uvm_rl_entries.iter_mut() {
+             rl.clear_and_free();
+         }
+@@ -1316,6 +1330,16 @@ impl LiveEngine {
+ 
+     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
+         let align = align.max(0x1000);
++        if !self.vram_holes.is_empty() {
++            if let Some(addr) = self.take_vram_hole(bytes, align) {
++                return Some(addr);
++            }
++            if self.release_held_vram() {
++                if let Some(addr) = self.take_vram_hole(bytes, align) {
++                    return Some(addr);
++                }
++            }
++        }
+         let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
+         if next < self.vram_floor {
+             return None;
+@@ -1324,6 +1348,67 @@ impl LiveEngine {
+         Some(next)
+     }
+ 
++    /// A free block of exactly `bytes` at `align` from `vram_holes` (the callers' sizes
++    /// repeat: 16 KiB roots and small page tables), or `None`.
++    fn take_vram_hole(&mut self, bytes: u64, align: u64) -> Option<u64> {
++        for hole in self.vram_holes.iter_mut() {
++            if hole.bytes == bytes && hole.root == 0 && hole.addr % align == 0 {
++                hole.bytes = 0;
++                return Some(hole.addr);
++            }
++        }
++        None
++    }
++
++    /// Frees the held blocks of every page directory no bound channel uses any more, with
++    /// one TLB invalidate (all VA, all PDB) each, so a reused page-table page carries no
++    /// cached translation. Returns whether anything was freed.
++    fn release_held_vram(&mut self) -> bool {
++        let mut freed = false;
++        for i in 0..self.vram_holes.len() {
++            let hole = self.vram_holes.as_slice()[i];
++            if hole.bytes == 0 || hole.root == 0 || self.pdb_bound(hole.root) {
++                continue;
++            }
++            for other in self.vram_holes.iter_mut() {
++                if other.root == hole.root {
++                    other.root = 0;
++                }
++            }
++            self.flush_tlb(hole.root);
++            freed = true;
++        }
++        freed
++    }
++
++    /// Whether a bound channel's instance block points at page directory `pdb_phys`:
++    /// `PCCSR_CHANNEL_INST` (0x800000 + 8 * chid) bit 31 bound, bits 29:28 target, 27:0
++    /// address >> 12 (`legacy_fifo::ccsr_bind_mmio`, nouveau gk104 fifo), and the PDB words
++    /// at instance +0x200 (`inst_pdb_words`). A bound channel whose instance block is not in
++    /// VRAM cannot be read through PRAMIN, so it counts as using the directory.
++    fn pdb_bound(&self, pdb_phys: u64) -> bool {
++        if !self.active || self.pci.is_null() {
++            return true;
++        }
++        let (w200, w204, _, _) = self.inst_pdb_words(pdb_phys);
++        for &ch in self.tracked_channels.as_slice() {
++            let ccsr = self.rd32(CCSR_BASE + 8 * u64::from(ch));
++            if ccsr & 0x8000_0000 == 0 {
++                continue;
++            }
++            if (ccsr >> 28) & 3 != 0 {
++                return true;
++            }
++            let inst = u64::from(ccsr & 0x0fff_ffff) << 12;
++            if self.pramin_read32(inst + 0x200) & !0xfff == w200 & !0xfff
++                && self.pramin_read32(inst + 0x204) == w204
++            {
++                return true;
++            }
++        }
++        false
++    }
++
+     fn pramin_write32(&self, phys: u64, val: u32) {
+         let saved = self.rd32(PRAMIN_WIN_REG);
+         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
+@@ -1511,6 +1596,30 @@ impl LiveEngine {
+         Some(page)
+     }
+ 
++    /// Hands back one UVM Maxwell tree page of the VA space whose root is `root`. It stays
++    /// held until no bound channel uses that root (`release_held_vram`); if the table of
++    /// holes cannot grow, the page stays allocated as before.
++    pub fn uvm_tree_free_page(&mut self, root: u64, phys: u64, bytes: u64) {
++        let hole = VramHole {
++            addr: phys,
++            bytes,
++            root,
++        };
++        for slot in self.vram_holes.iter_mut() {
++            if slot.bytes == 0 {
++                *slot = hole;
++                return;
++            }
++        }
++        let _ = self.vram_holes.push(hole);
++    }
++
++    /// After a VA space's tree pages were handed back: free them now if no bound channel
++    /// uses its root, else at a later `alloc_vram` that finds no free block.
++    pub fn uvm_tree_release(&mut self) {
++        let _ = self.release_held_vram();
++    }
++
+     /// hwtest 16 follow-up: write one page-table word of the UVM Maxwell tree
+     /// (a GF100 dual PDE entry or a v1 PTE) into its VRAM page. The bus flush keeps
+     /// the window writes ordered like `uvm_map_range` does.
+@@ -2242,6 +2351,7 @@ impl LiveEngine {
+         self.used_runlists = 0;
+         self.tracked_tsgs.clear_and_free();
+         self.tracked_channels.clear_and_free();
++        self.vram_holes.clear_and_free();
+         for slot in self.p2p_peers.iter_mut() {
+             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
+         }
+@@ -3427,6 +3537,7 @@ impl LiveEngine {
+         self.rl0_pre_submit_noted = false;
+         self.tracked_tsgs.clear_and_free();
+         self.tracked_channels.clear_and_free();
++        self.vram_holes.clear_and_free();
+         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
+             self.pramin_zero(dummy, 0x1000);
+             self.dummy_page = dummy;
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 76eafaa..07ab436 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -1081,6 +1081,26 @@ pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option
+     None
+ }
+ 
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_tree_free_page(gpu_id: u32, root: u64, phys: u64, bytes: u64) {
++    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
++        engine.uvm_tree_free_page(root, phys, bytes);
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_tree_free_page(_gpu_id: u32, _root: u64, _phys: u64, _bytes: u64) {}
++
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_tree_release(gpu_id: u32) {
++    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
++        engine.uvm_tree_release();
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_tree_release(_gpu_id: u32) {}
++
+ #[cfg(not(nv_rs_edu_guest))]
+ pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
+     if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index ba31d08..0b0ca61 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -178,13 +178,26 @@ impl SysmemPageTree {
+ 
+     fn destroy(&mut self) {
+         let dev = self.dev;
+-        // hwtest 16 follow-up: Maxwell tree pages are VRAM (null cpu) and stay
+-        // allocated in the bump allocator, same as `uvm_create_vas` tables.
++        // Maxwell tree pages are VRAM (null cpu) from the engine's window: the 16 KiB root
++        // and small page tables go back to it, held until no bound channel uses this root.
++        // Kept for good, they leaked ~36 MiB a die per Inkling run until the window ran out.
++        let mut vram_pages = false;
+         for page in self.pages.iter() {
+             if !page.cpu.is_null() {
+                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
++            } else if self.maxwell && self.active {
++                let bytes = if page.parent == u32::MAX {
++                    0x4000
++                } else {
++                    mmu_v1::small_pt_bytes(self.big_shift)
++                };
++                unsafe { rmapi_node::uvm_hw_tree_free_page(self.gpu_id, self.root_phys, page.phys, bytes) };
++                vram_pages = true;
+             }
+         }
++        if vram_pages {
++            unsafe { rmapi_node::uvm_hw_tree_release(self.gpu_id) };
++        }
+         self.pages.clear_and_free();
+         if !dev.is_null() {
+             unsafe { nv_rs_uvm_dev_put(dev) };
+-- 
+2.56.1
+

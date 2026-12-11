@@ -1,0 +1,4 @@
+== p30off (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1)
+  p30off-r1 fresh write 22.7 read 25.2 draft 325/603
+  p30off-r1 read30k write 14.3 read 120.0 draft 192/264
+ab-p30off DONE

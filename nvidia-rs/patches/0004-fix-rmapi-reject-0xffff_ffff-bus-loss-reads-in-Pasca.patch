@@ -1,0 +1,48 @@
+From 9a1a30670f3cfd2d8f1bf2a28f15c84164341739 Mon Sep 17 00:00:00 2001
+From: morebrackets <19673572+morebrackets@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:13:50 -0800
+Subject: [PATCH 04/74] fix(rmapi): reject 0xffff_ffff bus-loss reads in Pascal
+ CE topology decoder
+
+---
+ src/nvidia/src/rmapi/providers/kernel_ce.rs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia/src/rmapi/providers/kernel_ce.rs b/src/nvidia/src/rmapi/providers/kernel_ce.rs
+index 3e84c1d..04dfdf6 100644
+--- a/src/nvidia/src/rmapi/providers/kernel_ce.rs
++++ b/src/nvidia/src/rmapi/providers/kernel_ce.rs
+@@ -162,7 +162,7 @@ impl CeMapping {
+                     .iter_mut()
+                     .zip(&values[..pce_count])
+                 {
+-                    if val >> 20 != 0xbad {
++                    if val != u32::MAX && val >> 20 != 0xbad {
+                         *dst = if (val & 0xf) < max_lce {
+                             val
+                         } else {
+@@ -172,7 +172,7 @@ impl CeMapping {
+                     }
+                 }
+                 for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
+-                    if val >> 20 != 0xbad {
++                    if val != u32::MAX && val >> 20 != 0xbad {
+                         *dst = val;
+                         any_valid = true;
+                     }
+@@ -356,6 +356,12 @@ mod tests {
+         assert_eq!((!gp102.stubbed()) & 0x1ff, 0x0f);
+         assert!(gp102.grce_shared(0) && gp102.grce_shared(1));
+ 
++        // Bus-loss (0xffff_ffff) on Pascal must not treat GRCE_SHARED as valid live hardware.
++        let bus_lost = [u32::MAX; PCE_COUNT + GRCE_COUNT];
++        let gp102_fallback =
++            CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &bus_lost).unwrap();
++        assert_eq!((!gp102_fallback.stubbed()) & 0x1ff, 0x0f);
++
+         // Volta (GV100) still fails closed on any 0xbad register word.
+         assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
+     }
+-- 
+2.56.1
+

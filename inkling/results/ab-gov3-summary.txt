@@ -1,0 +1,4 @@
+== gov3 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1)
+  gov3-r1 fresh write 22.8 read 26.5 draft 351/623
+  gov3-r1 read30k write 17.3 read 128.9 draft 188/246
+ab-gov3 DONE

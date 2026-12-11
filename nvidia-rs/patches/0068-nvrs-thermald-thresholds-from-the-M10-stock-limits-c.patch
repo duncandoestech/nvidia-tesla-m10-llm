@@ -1,0 +1,97 @@
+From e26a41afa38910732d5e34be422930d0fd96f3a9 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:50:58 -0600
+Subject: [PATCH 68/74] nvrs-thermald: thresholds from the M10 stock limits
+ (cool 78, hot 85, crit 89)
+
+Stock nvidia-smi on all four GM107 dies: slowdown 91 C, shutdown 96 C.
+The old hot 80 C throttled die 03 in every 30k-token Inkling prefill
+(it peaks at 80-82 C) without cooling it: a lower N barely changes that
+die's temperature (same voltage), so prefill lost ~3% for nothing.
+---
+ tools/host/nvrs/README.md        |  4 ++--
+ tools/host/nvrs/nvrs_thermald.py |  6 +++---
+ tools/host/nvrs/tests.sh         | 14 +++++++-------
+ 3 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/tools/host/nvrs/README.md b/tools/host/nvrs/README.md
+index ea2dbb7..ad35ff5 100644
+--- a/tools/host/nvrs/README.md
++++ b/tools/host/nvrs/README.md
+@@ -3,9 +3,9 @@
+ - `nvrs_smi.py`: table (`-l SECONDS` to repeat), `--json`, or `--prom FILE` for the
+   node_exporter textfile collector. Reads `gm107_temp`, `gm107_gpc_n`, `gm107_busy`.
+ - `nvrs_thermald.py`: clock governor. Raises each die one step per interval to `--target-n`
+-  (45) while at or below `--cool` (74 C), drops 1 step at `--hot` (80 C) then waits `--settle`
++  (45) while at or below `--cool` (78 C), drops 1 step at `--hot` (85 C) then waits `--settle`
+   (8 s) for the temperature to follow before the next step, goes to `--min-n`
+-  (30) at `--crit` (87 C) or after 3 bad temperature readings. Leaves dies that have not run a
++  (30) at `--crit` (89 C) or after 3 bad temperature readings. Leaves dies that have not run a
+   job yet (N < 20) alone. The driver has no power cap on GM107, so run this whenever clocks
+   are raised.
+ - `tests.sh`: both tools against a fake sysfs tree. Stdlib Python only.
+diff --git a/tools/host/nvrs/nvrs_thermald.py b/tools/host/nvrs/nvrs_thermald.py
+index 52d4137..ceb1fa7 100644
+--- a/tools/host/nvrs/nvrs_thermald.py
++++ b/tools/host/nvrs/nvrs_thermald.py
+@@ -117,9 +117,9 @@ def main():
+     ap.add_argument("--sysfs-root", default="/", metavar="DIR",
+                     help="prefix for the sysfs tree (default: real /sys)")
+     ap.add_argument("--interval", type=float, default=2.0, metavar="SECONDS")
+-    ap.add_argument("--crit", type=int, default=87)
+-    ap.add_argument("--hot", type=int, default=80)
+-    ap.add_argument("--cool", type=int, default=74)
++    ap.add_argument("--crit", type=int, default=89)
++    ap.add_argument("--hot", type=int, default=85)
++    ap.add_argument("--cool", type=int, default=78)
+     ap.add_argument("--step", type=int, default=1)
+     ap.add_argument("--settle", type=float, default=8.0, metavar="SECONDS",
+                     help="after a change, wait this long before the next hot/cool step "
+diff --git a/tools/host/nvrs/tests.sh b/tools/host/nvrs/tests.sh
+index 4720286..8b3eb8f 100644
+--- a/tools/host/nvrs/tests.sh
++++ b/tools/host/nvrs/tests.sh
+@@ -77,25 +77,25 @@ therm_case() { # name temp gpc expected [extra args]
+   local name="$1" temp="$2" gpc="$3" expected="$4"
+   shift 4
+   set_die "$D1" "$temp" "$gpc" "samples=1 gr=0 gr_eng=0 copy=0 period_us=2000"
+-  set_die "$D2" "76 hold-die" "44 cfg=1" ""   # neutral: 74<76<80 -> hold
++  set_die "$D2" "80 hold-die" "44 cfg=1" ""   # neutral: 78<80<85 -> hold
+   python3 nvrs_thermald.py --sysfs-root "$ROOT" --once "$@" >/dev/null 2>&1
+   check "$name" "$expected" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
+ }
+ 
+ therm_case "case3a temp 60 N 41 target 45 -> 42 (cool +1)" "60 x" "41 cfg=1" "42"
+-therm_case "case3b temp 82 N 45 -> 44 (hot -1)"            "82 x" "45 cfg=1" "44"
++therm_case "case3b temp 86 N 45 -> 44 (hot -1)"            "86 x" "45 cfg=1" "44"
+ therm_case "case3c temp 90 N 45 -> 30 (crit -> min-n)"     "90 x" "45 cfg=1" "30"
+-therm_case "case3d temp 76 N 44 -> 44 (hold)"              "76 x" "44 cfg=1" "44"
++therm_case "case3d temp 80 N 44 -> 44 (hold)"              "80 x" "44 cfg=1" "44"
+ therm_case "case3e N 19 -> unchanged (die not started)"    "60 x" "19 cfg=1" "19"
+ 
+ # 3h: settle. Hot for 1.5 s at a 0.1 s interval with --settle 8 -> one step only (45 -> 44);
+ #     with --settle 0 it keeps stepping down to min-n.
+-set_die "$D1" "82 x" "45 cfg=1" ""
+-set_die "$D2" "76 hold-die" "44 cfg=1" ""
++set_die "$D1" "86 x" "45 cfg=1" ""
++set_die "$D2" "80 hold-die" "44 cfg=1" ""
+ python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 --settle 8 >/dev/null 2>&1 &
+ pid=$!; sleep 1.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+ check "case3h hot with settle 8 -> one step (44)" "44" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
+-set_die "$D1" "82 x" "45 cfg=1" ""
++set_die "$D1" "86 x" "45 cfg=1" ""
+ python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 --settle 0 >/dev/null 2>&1 &
+ pid=$!; sleep 2.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+ check "case3i hot with settle 0 -> min-n (30)" "30" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
+@@ -103,7 +103,7 @@ check "case3i hot with settle 0 -> min-n (30)" "30" "$(first_field "$ROOT/sys/bu
+ # 3f: bad temp ("0 ...") three passes in a row -> fail-safe to min-n.
+ #     One process with a short interval; strikes are per-process state.
+ set_die "$D1" "0 raw20400=00000000" "45 cfg=1" ""
+-set_die "$D2" "76 hold-die" "44 cfg=1" ""
++set_die "$D2" "80 hold-die" "44 cfg=1" ""
+ python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 >/dev/null 2>&1 &
+ pid=$!
+ sleep 1.5
+-- 
+2.56.1
+

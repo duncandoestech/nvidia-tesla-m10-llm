@@ -1,0 +1,7 @@
+== tts3 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=3)
+  tts3-r1 fresh write 20.4 read 26.3 draft 298/530
+  tts3-r2 fresh write 20.7 read 43.5 draft 318/554
+== tts0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1)
+  tts0-r1 fresh write 19.7 read 25.0 draft 314/594
+  tts0-r2 fresh write 20.4 read 43.5 draft 302/551
+ab9 DONE

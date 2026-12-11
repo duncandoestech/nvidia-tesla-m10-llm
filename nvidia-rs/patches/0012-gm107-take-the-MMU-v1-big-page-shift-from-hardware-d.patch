@@ -1,0 +1,187 @@
+From 762723a6ba86cae95d819faa7e4470794c784b55 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 09:58:02 -0600
+Subject: [PATCH 12/74] gm107: take the MMU v1 big-page shift from hardware
+ (die runs 128 KiB pages)
+
+hwtest 4 root cause: NV_PFB_PRI_MMU_CTRL (0x100c80) = 0x00208000, bit 0 = 0 = 128 KiB big pages, so the MMU walks PDE index va>>27 while uvm_map_range hardcoded walk_va(va, 16) and filled 0x40. FECS took the bind, fetched the empty PDE 0x20 for GOLDEN_CTX_VA and faulted.
+
+- mmu_v1: big_page_shift_from_mmuctl (bit 0: 0 -> shift 17, 1 -> shift 16) and small_pt_bytes (1 << (shift + 1): 256 KiB at 128 KiB big pages, 128 KiB at 64 KiB).
+
+- LiveEngine.maxwell_big_page_shift reads 0x100c80 (never writes it); uvm_map_range and the golden PDE/PTE readback walk with it and size the small PT from it.
+
+- Unit test for both shifts: PDE index 0x20 vs 0x40 and PT size for GOLDEN_CTX_VA 0x1_0040_0000.
+
+- Per-step notes and the Maxwell fault dump kept for the next hardware test.
+---
+ src/nvidia/kernel/rmapi_engine.rs | 41 ++++++++++++++++++------
+ src/nvidia/src/gpu/legacy_hal.rs  | 52 +++++++++++++++++++++++++++++++
+ 2 files changed, 83 insertions(+), 10 deletions(-)
+
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 2310161..d74831b 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -345,8 +345,9 @@ const NOTE_GM107_GPCCS_POST: u32 = 0x4747_0016; // GPCCS leaving bind
+ const NOTE_GM107_CURCTX_POST: u32 = 0x4747_0017; // GR_CUR_CTX leaving bind
+ const NOTE_GM107_CURCTX_HI_POST: u32 = 0x4747_0018; // 0x409b04 leaving bind
+ // Readback of what FECS reads: instance-block words inst+0x200..0x214 and the PDE/PTE
+-// for GOLDEN_CTX_VA. A 128K big-page size would make walk_va(va,16) pick PDE index
+-// 0x40 instead of 0x20, so FECS would fetch an empty PDE and fault.
++// for GOLDEN_CTX_VA, walked with the hardware big-page shift (0x100c80 bit 0: 0 = 128K
++// -> PDE index 0x20, 1 = 64K -> 0x40 for this VA). The old hardcoded 64K walk filled
++// 0x40 while the die reads 0x20, so FECS fetched an empty PDE and faulted (hwtest 4).
+ const NOTE_GM107_RB_200: u32 = 0x4747_001a; // inst+0x200 (PDB word)
+ const NOTE_GM107_RB_204: u32 = 0x4747_001b; // inst+0x204 (PDB hi)
+ const NOTE_GM107_RB_208: u32 = 0x4747_001c; // inst+0x208 (VA limit lo)
+@@ -1062,6 +1063,15 @@ impl LiveEngine {
+         Some(())
+     }
+ 
++    /// Big-page shift for the Maxwell MMU v1, taken from hardware `NV_PFB_PRI_MMU_CTRL`
++    /// (`0x100c80`) bit 0 (`vm_pg_size`): 0 = 128 KiB big pages (shift 17, each PDE covers
++    /// 128 MiB), 1 = 64 KiB big pages (shift 16, 64 MiB). Read-only: RM leaves 128 KiB on
++    /// GM107 (hwtest 4 read `0x00208000` on the die) and the driver never writes it.
++    #[inline(never)]
++    pub fn maxwell_big_page_shift(&self) -> u8 {
++        mmu_v1::big_page_shift_from_mmuctl(self.rd32(u64::from(mmu_v1::NV_PFB_PRI_MMU_CTRL)))
++    }
++
+     /// Allocates a live page directory in VRAM:
+     /// - Maxwell (`GM107`–`GM206`): 2-level MMU v1 PDE table (`mmu_v1`).
+     /// - Pascal (`GP100`–`GP108`) & Volta (`GV100`): 5-level MMU v2 page directory.
+@@ -1071,7 +1081,10 @@ impl LiveEngine {
+             return None;
+         }
+         if self.arch_mode.is_maxwell() {
+-            // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
++            // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs,
++            // covering VA < 2048 << (big_page_shift + 10) — 128 GiB at 64 KiB big pages,
++            // 256 GiB at 128 KiB — past any VA in use). The PDE *index* is walked with
++            // the hardware big-page shift in `uvm_map_range`.
+             let pde = self.alloc_vram(0x4000, 0x1000)?;
+             self.pramin_zero(pde, 0x4000);
+             self.flush_bus();
+@@ -1109,10 +1122,15 @@ impl LiveEngine {
+             return None;
+         }
+         if self.arch_mode.is_maxwell() {
++            // Big-page shift from hardware `0x100c80` bit 0 (hwtest 4: the die runs 128
++            // KiB big pages, so the MMU reads PDE index `va>>27`, not the hardcoded
++            // `va>>26`). The small PT is sized from the same shift.
++            let big_page_shift = self.maxwell_big_page_shift();
++            let pt_bytes = mmu_v1::small_pt_bytes(big_page_shift);
+             let total_pages = bytes.div_ceil(0x1000);
+             for p in 0..total_pages {
+                 let va = va_base + p * 0x1000;
+-                let walk = mmu_v1::walk_va(va, 16).ok()?;
++                let walk = mmu_v1::walk_va(va, big_page_shift).ok()?;
+                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                 let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                     | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+@@ -1122,9 +1140,11 @@ impl LiveEngine {
+                 {
+                     dec.addr_small
+                 } else {
+-                    // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
+-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+-                    self.pramin_zero(pt, 0x2_0000);
++                    // One small PT per PDE: a 4 KiB PTE for every page of the PDE's
++                    // span = `1 << (shift + 1)` bytes (256 KiB at 128 KiB big pages,
++                    // 128 KiB at 64 KiB).
++                    let pt = self.alloc_vram(pt_bytes, 0x1000)?;
++                    self.pramin_zero(pt, pt_bytes);
+                     let mut next = dec;
+                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+                     next.addr_small = pt;
+@@ -2982,15 +3002,16 @@ impl LiveEngine {
+         note(NOTE_GM107_PDE, pdb_lo);
+ 
+         // Read back what FECS reads: the instance-block words and the PDE/PTE for
+-        // GOLDEN_CTX_VA. A 128K big-page size would make walk_va(va,16) compute PDE
+-        // index 0x40 instead of 0x20, so FECS would fetch an empty PDE and fault.
++        // GOLDEN_CTX_VA, walked with the hardware big-page shift (hwtest 4: the die runs
++        // 128 KiB big pages, so the MMU reads PDE index 0x20; the old hardcoded shift 16
++        // filled 0x40 and FECS fetched an empty PDE and faulted).
+         note(NOTE_GM107_RB_200, self.pramin_read32(inst + 0x200));
+         note(NOTE_GM107_RB_204, self.pramin_read32(inst + 0x204));
+         note(NOTE_GM107_RB_208, self.pramin_read32(inst + 0x208));
+         note(NOTE_GM107_RB_20c, self.pramin_read32(inst + 0x20c));
+         note(NOTE_GM107_RB_210, self.pramin_read32(inst + 0x210));
+         note(NOTE_GM107_RB_214, self.pramin_read32(inst + 0x214));
+-        let gw = mmu_v1::walk_va(GOLDEN_CTX_VA, 16).ok();
++        let gw = mmu_v1::walk_va(GOLDEN_CTX_VA, self.maxwell_big_page_shift()).ok();
+         if gw.is_some() {
+             let w = gw.unwrap();
+             let pde_addr = pde + u64::from(w.pde_index) * 8;
+diff --git a/src/nvidia/src/gpu/legacy_hal.rs b/src/nvidia/src/gpu/legacy_hal.rs
+index 5dd1d89..7012538 100644
+--- a/src/nvidia/src/gpu/legacy_hal.rs
++++ b/src/nvidia/src/gpu/legacy_hal.rs
+@@ -339,6 +339,28 @@ pub mod mmu_v1 {
+         Some((pde_idx, pte_idx))
+     }
+ 
++    /// Big-page shift for MMU v1, taken from hardware `NV_PFB_PRI_MMU_CTRL` (`0x100c80`)
++    /// bit 0 (`vm_pg_size`): 0 = 128 KiB big pages (shift 17, each PDE covers 128 MiB),
++    /// 1 = 64 KiB big pages (shift 16, 64 MiB). Read-only: RM leaves 128 KiB on GM107
++    /// (hwtest 4 read `0x00208000` on the die), and the driver never writes the register.
++    #[inline]
++    pub const fn big_page_shift_from_mmuctl(mmuctl: u32) -> u8 {
++        if mmuctl & 1 != 0 {
++            16
++        } else {
++            17
++        }
++    }
++
++    /// Bytes of one small (4 KiB) PTE table covered by a single PDE entry: the PDE spans
++    /// `1 << (big_page_shift + 10)` bytes of VA = `1 << (big_page_shift - 2)` entries at
++    /// 8 bytes = `1 << (big_page_shift + 1)` bytes (256 KiB at 128 KiB big pages, 128 KiB
++    /// at 64 KiB).
++    #[inline]
++    pub const fn small_pt_bytes(big_page_shift: u8) -> u64 {
++        1u64 << (big_page_shift as u64 + 1)
++    }
++
+     pub const NV_MMU_PTE_KIND_PITCH: u8 = 0x00;
+     pub const NV_MMU_PTE_KIND_SMSKED_MESSAGE: u8 = 0xca;
+ 
+@@ -2215,4 +2237,34 @@ mod tests {
+         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
+         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+     }
++
++    #[test]
++    fn gm107_big_page_shift_from_hw_drives_pde_index_and_small_pt_size() {
++        // hwtest 4 on the die: NV_PFB_PRI_MMU_CTRL (0x100c80) = 0x00208000, bit 0 = 0
++        // -> 128 KiB big pages (shift 17); bit 0 = 1 -> 64 KiB (shift 16).
++        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8000), 17);
++        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8001), 16);
++
++        // GOLDEN_CTX_VA 0x1_0040_0000: with 128 KiB big pages the MMU reads PDE index
++        // 0x20 (hwtest 4's fault); the old hardcoded shift 16 filled 0x40 instead.
++        let walk_128k = mmu_v1::walk_va(
++            0x1_0040_0000,
++            mmu_v1::big_page_shift_from_mmuctl(0x0020_8000),
++        )
++        .unwrap();
++        let walk_64k = mmu_v1::walk_va(
++            0x1_0040_0000,
++            mmu_v1::big_page_shift_from_mmuctl(0x0020_8001),
++        )
++        .unwrap();
++        assert_eq!(walk_128k.pde_index, 0x20);
++        assert_eq!(walk_64k.pde_index, 0x40);
++        assert_eq!(walk_128k.small_pte_index, 0x400);
++        assert_eq!(walk_64k.small_pte_index, 0x400);
++
++        // Small PT sized from the shift: 32768 PTEs (256 KiB) at 128 KiB big pages,
++        // 16384 PTEs (128 KiB) at 64 KiB.
++        assert_eq!(mmu_v1::small_pt_bytes(17), 0x4_0000);
++        assert_eq!(mmu_v1::small_pt_bytes(16), 0x2_0000);
++    }
+ }
+-- 
+2.56.1
+

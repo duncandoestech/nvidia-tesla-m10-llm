@@ -1,0 +1,110 @@
+From 27927492e71f94a2ee3c9fa6fffe7c9ab72bae65 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 01:28:55 -0600
+Subject: [PATCH 50/74] gm107: size VRAM from the FBPs as stock does (8 GiB per
+ M10 die, not 4)
+
+0x10f20c on GM107 holds one framebuffer partition's size (4096 MB), so each Tesla M10 die
+reported 4 GiB and CUDA saw 3822 MiB: allocations above ~3 GiB failed and a 23 GB model
+could not load across four dies (hwtest 29bz-29cb). Stock reads the FBP count (0x22438 = 2)
+and sums 0x11020c + fbp * 0x1000 (0x1000 MB each); do the same for GM107/GM108 (Maxwell1),
+with a unit test. GM20x keeps the old read (no stock trace for it).
+
+The Maxwell1/Maxwell2 split tested hal_index <= 1, but GM107 hal_index is 0x18, so GM107
+was treated as Maxwell2. Choose the family by chip id instead.
+
+Die 06: CUDA total 7918 MiB, single allocations up to 7 GiB, 256 MiB chunks fill 7424 MiB,
+stress/probe/stress pass (hwtest 29ce/29cg). Stock structures (BAR1 inst, runlists, GPC
+scratch pages) stay inside the top 48 MiB the engine allocator already leaves alone.
+---
+ reports/kernel-module-codegen-validation.json |  4 ++--
+ src/nvidia/kernel/adapter_start.rs            |  7 ++++++-
+ src/nvidia/src/mmu/vram.rs                    | 17 +++++++++++++++++
+ src/nvidia/src/rmapi/gpu_tests.rs             | 10 ++++++++++
+ 4 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 4b81aed..c5911f5 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "f33562e2540dc4ed1eec6144c0c7045ee1074e47f78d1c0f5272a1c22d694230",
+-  "module_sha256": "fbb0611fa6cb13fcf5bc7d6526e24ddf43e7da4b09e3cd9ca1e8924db21a9c42",
++  "object_sha256": "88bdc3e0c04c3303a083b00d138e958d14a2e00b335f51310b27e288fb94fa6c",
++  "module_sha256": "904492a6db1c86e6573c884e91ec2d2c6a6206974507f9ee89461fbd31a3bb01",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index 18b9a5f..e176edf 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -2158,7 +2158,12 @@ fn boot_maxwell_pascal_pre_gsp(
+     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
+     let family = if profile.id.is_pascal() {
+         nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+-    } else if profile.hal_index <= 1 {
++    } else if matches!(
++        profile.id,
++        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
++            | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108
++    ) {
++        // 29cd: by chip id; GM107 hal_index is 0x18, so `hal_index <= 1` made it Maxwell2.
+         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
+     } else {
+         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+diff --git a/src/nvidia/src/mmu/vram.rs b/src/nvidia/src/mmu/vram.rs
+index b348f1e..4ab933b 100644
+--- a/src/nvidia/src/mmu/vram.rs
++++ b/src/nvidia/src/mmu/vram.rs
+@@ -67,6 +67,23 @@ pub fn read_vram_bytes_for_family(
+     use crate::gpu::chip_arch::ArchFamily;
+     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
+     let bytes = match family {
++        // GM107/GM108: the sum over the FBPs (count in `0x22438` [4:0]) of `0x11020c + fbp *
++        // 0x1000` (MB in [19:0]), as stock GM107 reads it (0x22438 = 2, 0x11020c = 0x11120c =
++        // 0x1000 on a Tesla M10 die = 8 GiB). `0x10f20c` there is one partition's 4096 MB, so
++        // the old read reported half the VRAM (hwtest 29cb).
++        ArchFamily::Maxwell1
++            if read32(0x0002_2438)
++                .filter(|&v| valid(v))
++                .is_some_and(|v| v & 0x1f != 0) =>
++        {
++            let fbps = read32(0x0002_2438)? & 0x1f;
++            let mut mb = 0u64;
++            for fbp in 0..fbps {
++                let raw = read32(0x0011_020c + fbp * 0x1000).filter(|&v| valid(v))?;
++                mb += u64::from(raw & 0x000f_ffff);
++            }
++            mb << 20
++        }
+         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
+             if let Some(raw) = read32(0x0010_f20c).filter(|&v| valid(v)) {
+                 let mb = u64::from(raw & 0x000f_ffff);
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index 3a33e49..68abd99 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -3195,6 +3195,16 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
+         }),
+         Some(8u64 << 30)
+     );
++    // GM107 (Tesla M10 die): two FBPs of 4096 MB each, per the stock trace.
++    assert_eq!(
++        read_vram_bytes_for_family(ArchFamily::Maxwell1, |r| match r {
++            0x2_2438 => Some(2),
++            0x11_020c | 0x11_120c => Some(0x1000),
++            0x10_f20c => Some(0x1000),
++            _ => None,
++        }),
++        Some(8u64 << 30)
++    );
+     assert_eq!(
+         read_vram_bytes_for_family(ArchFamily::Pascal, |r| {
+             (r == 0x10_0ce0).then_some((16 << 4) | 10)
+-- 
+2.56.1
+

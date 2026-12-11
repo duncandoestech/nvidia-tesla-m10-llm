@@ -1,0 +1,243 @@
+From 2f801da9e65c7b3a512742f5052b50973f8f68e5 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:58:09 -0600
+Subject: [PATCH 63/74] gm107: per-die sysfs core clock (gm107_gpc_n) and
+ temperature (gm107_temp)
+
+/sys/bus/pci/devices/<bdf>/gm107_temp reads the die temperature from 0x20400 (nouveau
+g84_temp_get, used by gm107_therm; 0x20460 reads 0xbadf5040 on GM107). The hwmon node still
+reports placeholders (35 C, 39.5 W).
+
+gm107_gpc_n reads the GPCPLL state; writing N slides the core clock with stock's own NDIV slide,
+the writes gm107_clocks_up replays for its N 0x14 -> 0x25 step with only the target N changed.
+Refused unless the PLL is in the state stock's P0 switch leaves (M 8, PL 1, 0x13700c 0x0200f4f4,
+0x13701c 0x41001d14, GPC on the PLL); N limited to 20..47 (37 = stock P0 1032 MHz, 47 ~ 1310
+MHz; stock's highest listed boost clock is 1306). Voltage stays at stock P0 (PWM 0x46/0x60).
+
+Hardware (4 dies, fan 100%): N 39..47 in steps of 2, each 60 s of bit-exact fp32 FMA + u32
+checks on all dies (scripts/clkcheck.c): 0 bad words at every step; clkprobe clock 936 -> 1170
+(+25%). Inkling 2 Mini 4-die at N 47: text identical to the 1-die engine; write 16.0 -> 18.4
+t/s, read 35k 117.4 -> 131.3 t/s; hottest die 80 C at the end of the 35k read.
+---
+ kernel-open/nvidia/pci_driver.c               | 160 ++++++++++++++++++
+ reports/kernel-module-codegen-validation.json |   5 +-
+ 2 files changed, 164 insertions(+), 1 deletion(-)
+
+diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
+index 96b61b2..f82b21b 100644
+--- a/kernel-open/nvidia/pci_driver.c
++++ b/kernel-open/nvidia/pci_driver.c
+@@ -69,6 +69,164 @@ static void nv_rs_rmapi_release(void *cookie)
+ {
+     nv_rs_pci_put(cookie);
+ }
++/* GM107 (Tesla M10) live core clock and temperature, per die:
++ *   gm107_temp  (ro): die temperature in degrees C from 0x20400 (nouveau g84_temp_get, which
++ *                     gm107_therm uses; 0x20460 is the Turing-era sensor), then both raw words.
++ *   gm107_gpc_n (rw): GPCPLL NDIV. A write slides the PLL to the new N with stock's own NDIV
++ *                     slide (the same writes gm107_clocks_up replays from the stock trace for
++ *                     its N 0x14 -> 0x25 step, only the target N differs): slowdown on, step
++ *                     config, coefficient, en_dynramp, wait 0x1328a0 bit 24, restore.
++ * The write is refused unless the PLL is in the state stock's P0 switch leaves (M 8, PL 1,
++ * 0x13700c 0x0200f4f4, 0x13701c 0x41001d14, GPC on the PLL), and N is kept to 20..47
++ * (N 37 = stock P0 1032 MHz; 47 ~ 1310 MHz, stock's highest listed boost clock is 1306). */
++#define NV_RS_GM107_CLK_SLOTS 8
++static DEFINE_MUTEX(nv_rs_gm107_clk_lock);
++static struct {
++    struct pci_dev *pdev;
++    struct nv_rs_pci *lease;
++} nv_rs_gm107_clk_slots[NV_RS_GM107_CLK_SLOTS];
++
++static struct nv_rs_pci *nv_rs_gm107_clk_lease(struct device *dev)
++{
++    int i;
++    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++)
++        if (nv_rs_gm107_clk_slots[i].pdev == to_pci_dev(dev))
++            return nv_rs_gm107_clk_slots[i].lease;
++    return NULL;
++}
++static u32 nv_rs_gm107_rd(struct nv_rs_pci *p, u64 reg)
++{
++    u32 v = 0;
++    if (nv_rs_pci_read32(p, reg, &v))
++        v = U32_MAX;
++    return v;
++}
++static ssize_t gm107_temp_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++    struct nv_rs_pci *p;
++    u32 t = 0, raw460 = 0;
++    (void)attr;
++    mutex_lock(&nv_rs_gm107_clk_lock);
++    p = nv_rs_gm107_clk_lease(dev);
++    if (p) {
++        t = nv_rs_gm107_rd(p, 0x20400);
++        raw460 = nv_rs_gm107_rd(p, 0x20460);
++    }
++    mutex_unlock(&nv_rs_gm107_clk_lock);
++    if (!p)
++        return -ENODEV;
++    return sysfs_emit(buf, "%u raw20400=%08x raw20460=%08x\n", t & 0x1ff, t, raw460);
++}
++static DEVICE_ATTR_RO(gm107_temp);
++static ssize_t gm107_gpc_n_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++    struct nv_rs_pci *p;
++    u32 coeff = 0, cfg = 0, cfg2 = 0, slow = 0, sel = 0, pwm = 0;
++    (void)attr;
++    mutex_lock(&nv_rs_gm107_clk_lock);
++    p = nv_rs_gm107_clk_lease(dev);
++    if (p) {
++        cfg = nv_rs_gm107_rd(p, 0x137000);
++        coeff = nv_rs_gm107_rd(p, 0x137004);
++        cfg2 = nv_rs_gm107_rd(p, 0x13700c);
++        slow = nv_rs_gm107_rd(p, 0x13701c);
++        sel = nv_rs_gm107_rd(p, 0x137100);
++        pwm = nv_rs_gm107_rd(p, 0x20344);
++    }
++    mutex_unlock(&nv_rs_gm107_clk_lock);
++    if (!p)
++        return -ENODEV;
++    return sysfs_emit(buf, "%u cfg=%08x coeff=%08x cfg2=%08x slowdown=%08x sel=%08x pwm=%08x\n",
++                      (coeff >> 8) & 0xff, cfg, coeff, cfg2, slow, sel, pwm);
++}
++static ssize_t gm107_gpc_n_store(struct device *dev, struct device_attribute *attr,
++                                 const char *buf, size_t count)
++{
++    struct nv_rs_pci *p;
++    u32 n, coeff, i;
++    int error = 0;
++    (void)attr;
++    if (kstrtou32(buf, 0, &n))
++        return -EINVAL;
++    if (n < 20 || n > 47)
++        return -ERANGE;
++    mutex_lock(&nv_rs_gm107_clk_lock);
++    p = nv_rs_gm107_clk_lease(dev);
++    if (!p) {
++        error = -ENODEV;
++        goto out;
++    }
++    coeff = nv_rs_gm107_rd(p, 0x137004);
++    if ((coeff & 0x3f00ff) != 0x10008 || nv_rs_gm107_rd(p, 0x13700c) != 0x0200f4f4 ||
++        nv_rs_gm107_rd(p, 0x13701c) != 0x41001d14 || !(nv_rs_gm107_rd(p, 0x137100) & 1)) {
++        error = -EBUSY;
++        goto out;
++    }
++    if (((coeff >> 8) & 0xff) == n)
++        goto out;
++    nv_rs_pci_write32(p, 0x137014, 0xe6001e80);
++    nv_rs_pci_write32(p, 0x137010, nv_rs_gm107_rd(p, 0x137010));
++    nv_rs_pci_write32(p, 0x137014, 0xe6001e00);
++    nv_rs_pci_write32(p, 0x13701c, 0x41401d14);
++    nv_rs_pci_write32(p, 0x13700c, 0x0200f4f0);
++    nv_rs_pci_write32(p, 0x137004, (coeff & ~0xff00u) | (n << 8));
++    nv_rs_pci_write32(p, 0x13701c, 0xc1401d14);
++    for (i = 0; i < 100000; i++)
++        if (nv_rs_gm107_rd(p, 0x1328a0) & 0x1000000)
++            break;
++    if (i == 100000)
++        error = -ETIMEDOUT;
++    nv_rs_pci_write32(p, 0x13700c, 0x0200f4f4);
++    nv_rs_pci_write32(p, 0x13701c, 0x41401d14);
++    nv_rs_pci_write32(p, 0x13701c, 0x41001d14);
++    dev_info(dev, "gm107 gpcpll N %u -> %u (%s, %u polls)\n", (coeff >> 8) & 0xff, n,
++             error ? "slide timeout" : "ok", i);
++out:
++    mutex_unlock(&nv_rs_gm107_clk_lock);
++    return error ? error : (ssize_t)count;
++}
++static DEVICE_ATTR_RW(gm107_gpc_n);
++
++static void nv_rs_gm107_clk_add(struct pci_dev *pdev, struct nv_rs_pci *lease, u32 boot0)
++{
++    int i;
++    if ((boot0 & 0x1ff00000) != 0x11700000 || !nv_rs_pci_get(lease))
++        return;
++    mutex_lock(&nv_rs_gm107_clk_lock);
++    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
++        if (!nv_rs_gm107_clk_slots[i].pdev) {
++            nv_rs_gm107_clk_slots[i].pdev = pdev;
++            nv_rs_gm107_clk_slots[i].lease = lease;
++            break;
++        }
++    }
++    mutex_unlock(&nv_rs_gm107_clk_lock);
++    if (i == NV_RS_GM107_CLK_SLOTS) {
++        nv_rs_pci_put(lease);
++        return;
++    }
++    if (device_create_file(&pdev->dev, &dev_attr_gm107_temp) ||
++        device_create_file(&pdev->dev, &dev_attr_gm107_gpc_n))
++        dev_warn(&pdev->dev, "gm107 clock/temperature sysfs files not created\n");
++}
++static void nv_rs_gm107_clk_remove(struct pci_dev *pdev)
++{
++    struct nv_rs_pci *lease = NULL;
++    int i;
++    device_remove_file(&pdev->dev, &dev_attr_gm107_gpc_n);
++    device_remove_file(&pdev->dev, &dev_attr_gm107_temp);
++    mutex_lock(&nv_rs_gm107_clk_lock);
++    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
++        if (nv_rs_gm107_clk_slots[i].pdev == pdev) {
++            lease = nv_rs_gm107_clk_slots[i].lease;
++            nv_rs_gm107_clk_slots[i].pdev = NULL;
++            nv_rs_gm107_clk_slots[i].lease = NULL;
++        }
++    }
++    mutex_unlock(&nv_rs_gm107_clk_lock);
++    if (lease)
++        nv_rs_pci_put(lease);
++}
+ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+     struct nv_rs_gpu_owner *owner;
+@@ -118,6 +276,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+             nv_rs_pci_put(lease);
+         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
+     }
++    nv_rs_gm107_clk_add(pdev, lease, info.boot0);
+     if (nv_rs_hwmon_register(pdev) < 0)
+         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
+     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
+@@ -133,6 +292,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
+     if (!owner) return;
+     /* No engines/IRQs are active during current preparation. Future runtime
+      * must quiesce them before this final driver-reference handoff. */
++    nv_rs_gm107_clk_remove(pdev);
+     nv_rs_hwmon_unregister(pdev);
+     nv_rs_rmapi_node_gpu_remove(pdev);
+     pci_set_drvdata(pdev, NULL);
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 61e1e2b..f372a3c 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -32,7 +32,7 @@
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+   "object_sha256": "24f1e7b9c3ea5ea5c63673546635c1ecd260407edc34e1c32ddc8f14e8c35ec4",
+-  "module_sha256": "50aeed04cd9b573452381c74efb7b5710c1d074bf58b630f7c72d168f8cac6db",
++  "module_sha256": "51783150ba5f2ab898f4e6baef057cc4ca24fe97227f595b76ac0e0c01c7092a",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+@@ -101,6 +101,8 @@
+     "                 U current_work",
+     "                 U delayed_work_timer_fn",
+     "                 U destroy_workqueue",
++    "                 U device_create_file",
++    "                 U device_remove_file",
+     "                 U disable_irq",
+     "                 U dma_alloc_attrs",
+     "                 U dma_buf_export",
+@@ -135,6 +137,7 @@
+     "                 U kfree",
+     "                 U kmalloc_caches",
+     "                 U kstrdup",
++    "                 U kstrtouint",
+     "                 U kthread_create_on_node",
+     "                 U ktime_get_raw",
+     "                 U ktime_get_real_ts64",
+-- 
+2.56.1
+

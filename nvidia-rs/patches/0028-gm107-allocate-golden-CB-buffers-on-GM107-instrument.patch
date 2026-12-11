@@ -1,0 +1,347 @@
+From d9c048ed24ce2d169b1ebe45896a2b39de015b2d Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 10:06:17 -0600
+Subject: [PATCH 28/74] gm107: allocate golden CB buffers on GM107 + instrument
+ both bind paths (hwtest 20)
+
+Root cause of hwtest 19: run_gm107_golden never allocated BUNDLE_CB/PAGEPOOL/ATTRIBUTE_CB (only the GV100 setup_golden_instance_block sets *_cb_phys), so global_ctx_buffers_phys returned phys=0, map_global_ctx_buffers skipped every buffer and still set globals_mapped=true. Now: allocate+zero+map them into the golden PDE at the golden VAs; map_global_ctx_buffers requires >=1 non-zero buffer mapped; notes at 0x4747_0800+ (bind ran, tree found, triples, per-buffer result, final flag); golden-space CB walk at 0x4747_0840; FECS/GPCCS moved to 0x4747_0680 (header dump overlap).
+---
+ reports/kernel-module-codegen-validation.json |   6 +-
+ src/nvidia/kernel/rmapi_engine.rs             |  74 +++++++++++-
+ src/nvidia/kernel/rmapi_node.rs               |  13 +++
+ src/nvidia/kernel/uvm_interface_ffi.rs        |   7 ++
+ src/nvidia/kernel/uvm_node.rs                 | 107 ++++++++++++++----
+ 5 files changed, 178 insertions(+), 29 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index fb19ea8..6585063 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -22,7 +22,7 @@
+   },
+   "largest_conservative_function_stack_bytes": 1000,
+   "ibt_gate_enforced": true,
+-  "functions_without_endbr": 3526,
++  "functions_without_endbr": 3528,
+   "endbr64_at_every_function_entry_informational": false,
+   "data_relocations_to_code": 225,
+   "data_relocation_targets_without_endbr": 0,
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "260000dda582c0f02caeff7a2f1dc3426fbbc4589b55f26f6a57507d8fc0f0bf",
+-  "module_sha256": "b59d31adb7777d743206375b82c197eb24f9764dae2790ea3e18a072893a1638",
++  "object_sha256": "065e255d08c16fb83d14f83bb253cb58b1d1802ecf7074d46ba12de02784002a",
++  "module_sha256": "8f46e8b9b8fa5b18b9c53de9ba9088bf2c9a1463689f22f8a48ac4c8544f1405",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 2cd996f..ec1dfa3 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -454,12 +454,16 @@ const NOTE_GOLDEN_PT_BASE: u32 = 0x4747_0500; // walker control: GOLDEN_CTX_VA w
+ // mailboxes / current / next / watchdog and GPCCS at the hang.
+ const NOTE_GR_CTX_WALK_BASE: u32 = 0x4747_0600; // + slot*8: ctx, bundle, pagepool, attrib
+ const NOTE_CTX_IMAGE_BASE: u32 = 0x4747_0620; // + i = ctx image head, i < 64 (0x100 bytes)
+-const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0640; // + i = 0x409800 + i*4, i < 8
+-const NOTE_FECS_WATCHDOG: u32 = 0x4747_0648; // 0x409c18
+-const NOTE_FECS_CURCTX: u32 = 0x4747_0649; // 0x409b00
+-const NOTE_FECS_NEXTCTX: u32 = 0x4747_064a; // 0x409b04
+-const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0650; // + i = 0x41a800 + i*4, i < 8
++// hwtest 20: FECS/GPCCS moved to 0x680+ (the 64-word ctx header dump ran to 0x65f).
++const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0680; // + i = 0x409800 + i*4, i < 8
++const NOTE_FECS_WATCHDOG: u32 = 0x4747_0688; // 0x409c18
++const NOTE_FECS_CURCTX: u32 = 0x4747_0689; // 0x409b00
++const NOTE_FECS_NEXTCTX: u32 = 0x4747_068a; // 0x409b04
++const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0690; // + i = 0x41a800 + i*4, i < 8
+ const NOTE_GOLDEN_IMAGE_BASE: u32 = 0x4747_0700; // + i = golden image head, i < 64 (0x100 bytes)
++// hwtest 20: golden-space walk of the 3 CB VAs (the real PTEs behind the golden
++// image's CB registers) and the bind-path diagnostics written by uvm_node.
++const NOTE_GOLDEN_CB_WALK_BASE: u32 = 0x4747_0840; // + slot*8: bundle, pagepool, attrib
+ const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
+ const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
+ const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
+@@ -3030,7 +3034,7 @@ impl LiveEngine {
+     /// hwtest 8: record a bring-up note from anywhere in the engine (no-op without a BAR0
+     /// handle). Same sink as the `note` closures in `activate_legacy`/`run_gm107_golden`.
+     #[inline(never)]
+-    fn note_bringup(&self, code: u32, value: u32) {
++    pub fn note_bringup(&self, code: u32, value: u32) {
+         if !self.pci.is_null() {
+             unsafe { nv_rs_bringup_note(self.pci, code, value) };
+         }
+@@ -3211,6 +3215,50 @@ impl LiveEngine {
+         {
+             return false;
+         }
++        // hwtest 20: allocate + zero the 3 global GR circular buffers and map them
++        // into the golden PDE at the golden VAs. The GM107 path never ran the GV100
++        // `setup_golden_instance_block` that sets `bundle_cb_phys`/`pagepool_phys`/
++        // `attrib_cb_phys`, so `global_ctx_buffers_phys()` returned phys = 0 and the
++        // per-channel map silently skipped every buffer.
++        let bundle_bytes = u64::from(GOLDEN_BUNDLE_CB_SIZE);
++        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
++        let bundle_phys = self.alloc_vram(bundle_bytes, 0x1000).unwrap_or(0);
++        let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000).unwrap_or(0);
++        let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000).unwrap_or(0);
++        if bundle_phys == 0 || pagepool_phys == 0 || attrib_phys == 0 {
++            return false;
++        }
++        self.pramin_zero(bundle_phys, bundle_bytes);
++        self.pramin_zero(pagepool_phys, GOLDEN_PAGEPOOL_SIZE);
++        self.pramin_zero(attrib_phys, attrib_bytes);
++        self.bundle_cb_phys = bundle_phys;
++        self.pagepool_phys = pagepool_phys;
++        self.attrib_cb_phys = attrib_phys;
++        if self
++            .uvm_map_range(pde, pde, GOLDEN_BUNDLE_CB_VA, bundle_phys, bundle_bytes, true)
++            .is_none()
++        {
++            return false;
++        }
++        if self
++            .uvm_map_range(
++                pde,
++                pde,
++                GOLDEN_PAGEPOOL_VA,
++                pagepool_phys,
++                GOLDEN_PAGEPOOL_SIZE,
++                true,
++            )
++            .is_none()
++        {
++            return false;
++        }
++        if self
++            .uvm_map_range(pde, pde, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes, true)
++            .is_none()
++        {
++            return false;
++        }
+         let inst_opt = self.alloc_vram(0x1000, 0x1000);
+         if inst_opt.is_none() {
+             return false;
+@@ -3804,6 +3852,20 @@ impl LiveEngine {
+         }
+         if self.golden_pdb != 0 {
+             self.note_pt_walk(NOTE_GOLDEN_PT_BASE, self.golden_pdb, GOLDEN_CTX_VA);
++            // hwtest 20: golden-space walk of the 3 CB VAs (the real PTEs behind the
++            // golden image's CB registers; PDE 0 = the golden scratch never had them
++            // either, so the channel map needs fresh allocations).
++            for (slot, va) in [
++                GOLDEN_BUNDLE_CB_VA,
++                GOLDEN_PAGEPOOL_VA,
++                GOLDEN_ATTRIB_CB_VA,
++            ].iter().enumerate() {
++                self.note_pt_walk(
++                    NOTE_GOLDEN_CB_WALK_BASE + (slot * 8) as u32,
++                    self.golden_pdb,
++                    *va,
++                );
++            }
+             // hwtest 19: golden image header 0x00..0x100, side by side with the channel
+             // ctx header (NOTE_CTX_IMAGE_BASE) to find the CB/patch fields the copy lost.
+             if let Some(walk) = mmu_v1::walk_va(GOLDEN_CTX_VA, self.maxwell_big_page_shift()).ok() {
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 75ed6e1..782884a 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -1236,6 +1236,19 @@ pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {
+ #[cfg(nv_rs_edu_guest)]
+ pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) {}
+ 
++// hwtest 20: bind-path diagnostics from `uvm_node.rs` into the bring-up note sink.
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_note(gpu_id: u32, code: u32, value: u32) {
++    unsafe {
++        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
++            eng.note_bringup(code, value);
++        }
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_note(_gpu_id: u32, _code: u32, _value: u32) {}
++
+ #[cfg(not(nv_rs_edu_guest))]
+ pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
+     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).any_fault_buffer_enabled() }
+diff --git a/src/nvidia/kernel/uvm_interface_ffi.rs b/src/nvidia/kernel/uvm_interface_ffi.rs
+index fb78da0..b3ecebe 100644
+--- a/src/nvidia/kernel/uvm_interface_ffi.rs
++++ b/src/nvidia/kernel/uvm_interface_ffi.rs
+@@ -1163,6 +1163,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
+             if bind_st != NvStatus::OK {
+                 return bind_st.0;
+             }
++            unsafe {
++                crate::rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    crate::uvm_node::NOTE_BIND_FFI_RAN,
++                    user_channel & 0xffff,
++                );
++            }
+             if n > 0 {
+                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
+                     if gpu_id != 0 && pde3 != 0 {
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index f85cb1c..34049d0 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -589,13 +589,45 @@ fn map_peer_bar1(
+     status::OK
+ }
+ 
++// hwtest 20: bind-path diagnostics (notes at 0x4747_0800+, see results-19).
++pub(crate) const NOTE_BIND_FFI_RAN: u32 = 0x4747_0800; // FFI bind ran (handle)
++pub(crate) const NOTE_BIND_BACKEND_RAN: u32 = 0x4747_0801; // Backend bind ran (handle)
++pub(crate) const NOTE_ENSURE_CLIENT: u32 = 0x4747_0802;
++pub(crate) const NOTE_ENSURE_GPU: u32 = 0x4747_0803;
++pub(crate) const NOTE_ENSURE_TREE: u32 = 0x4747_0804; // 0/1
++pub(crate) const NOTE_ENSURE_ROOT: u32 = 0x4747_0805; // root_phys lo
++pub(crate) const NOTE_CB_TRIPLE_BASE: u32 = 0x4747_0810; // + buf*4: va_lo, phys_lo, size_lo, ok (0xff = skipped)
++pub(crate) const NOTE_ENSURE_FINAL: u32 = 0x4747_081c; // 0/1
++
+ /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
+ /// On OOM, unmaps every page mapped during this attempt and returns `false` so
+ /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
+ #[inline(never)]
+ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
++    // hwtest 20: note each (va, phys, size) triple and its per-buffer result so a
++    // silent skip (phys = 0) is distinguishable from a successful map.
++    let gpu_id = tree.gpu_id;
++    let mut seen = 0;
+     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
+         if va != 0 && phys != 0 && size != 0 {
++            seen += 1;
++            unsafe {
++                rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4) as u32,
++                    va as u32,
++                );
++                rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 1) as u32,
++                    phys as u32,
++                );
++                rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 2) as u32,
++                    size as u32,
++                );
++            }
+             let pages = size / PAGE_4K;
+             for i in 0..pages {
+                 if !tree.map_page_4k(
+@@ -615,12 +647,37 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
+                             }
+                         }
+                     }
++                    unsafe {
++                        rmapi_node::uvm_hw_note(
++                            gpu_id,
++                            NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
++                            0,
++                        );
++                    }
+                     return false;
+                 }
+             }
++            unsafe {
++                rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
++                    1,
++                );
++            }
++        } else {
++            unsafe {
++                rmapi_node::uvm_hw_note(
++                    gpu_id,
++                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
++                    0xff,
++                );
++            }
+         }
+     }
+-    true
++    // hwtest 20 fix (b): only report success when at least one non-zero buffer
++    // existed and every non-zero buffer mapped; all-zero triples (GM107 before this
++    // round) must leave `globals_mapped` false for retry.
++    seen != 0
+ }
+ 
+ /// hwtest 19: the GSP-side bind path (`nv_rs_uvm_iface_bind_channel_resources`) binds
+@@ -628,15 +685,31 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
+ /// buffers would never be mapped into the channel's VA space and FECS stalls on the
+ /// switch-in fetching the golden image's CB VAs. Idempotent via `globals_mapped`.
+ #[inline(never)]
+-pub(crate) unsafe fn ensure_globals_mapped(client: u32, gpu_id: u32) {
++pub(crate) unsafe fn ensure_globals_mapped(client: u32, gpu_id: u32) -> bool {
++    unsafe {
++        rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_CLIENT, client);
++        rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_GPU, gpu_id);
++    }
+     if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
++        unsafe {
++            rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_TREE, 1);
++            rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_ROOT, tree.root_phys as u32);
++        }
+         if !tree.globals_mapped {
+             let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+-            if map_global_ctx_buffers(tree, &globals) {
+-                tree.globals_mapped = true;
+-            }
++            let ok = map_global_ctx_buffers(tree, &globals);
++            tree.globals_mapped = ok;
+             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
++            unsafe {
++                rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_FINAL, if ok { 1 } else { 0 });
++            }
++            return ok;
+         }
++        true
++    } else {
++        // No tree for this (client, gpu_id): nothing to map; do not fail the bind.
++        unsafe { rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_TREE, 0); }
++        true
+     }
+ }
+ 
+@@ -1140,21 +1213,15 @@ impl Backend for KernelUvmBackend {
+             Ok(id) => id,
+             Err(st) => return Ok(st),
+         };
+-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+-            // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
+-            // referenced by the saved golden context image once per VA space, before
+-            // promoting the channel context so OOM leaves channel state untouched and
+-            // fails the current bind while preserving retry on a later bind. hwtest 19:
+-            // on Maxwell the golden image's CB registers hold the golden VAs and FECS
+-            // fetches them through THIS channel's VA space at switch-in, so the mapping
+-            // must exist even when the bind carries no resources.
+-            if !tree.globals_mapped {
+-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+-                if !map_global_ctx_buffers(tree, &globals) {
+-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+-                    return Ok(status::NO_MEMORY);
+-                }
+-                tree.globals_mapped = true;
++        unsafe {
++            rmapi_node::uvm_hw_note(gpu_id, NOTE_BIND_BACKEND_RAN, handle & 0xffff);
++        }
++        if let Some(_tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
++            // hwtest 20: map the global CBs on first bind (instrumented
++            // `ensure_globals_mapped` does its own tree lookup); OOM fails this bind
++            // and leaves the flag false for retry on a later bind.
++            if !unsafe { ensure_globals_mapped(client, gpu_id) } {
++                return Ok(status::NO_MEMORY);
+             }
+         }
+         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+-- 
+2.56.1
+

@@ -1,0 +1,4 @@
+== bon2 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1)
+  bon2-r1 fresh write 22.5 read 25.3 draft 369/693
+  bon2-r2 fresh write 23.0 read 44.8 draft 389/728
+ab-bon2 DONE

@@ -1,0 +1,81 @@
+From 9963c52b5793cbe755539ffe8a96793056d88eca Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:37:59 -0600
+Subject: [PATCH 62/74] gm107: engine VRAM reserve 512 -> 256 MiB
+
+With page-table VRAM given back (5fb8b7b) the engine window no longer grows with every
+process: 20 CUDA processes plus three 4-die Inkling 2 Mini runs peaked near 50 MiB of the
+464 MiB it had. legacy_engine_reserve() now keeps 256 MiB (208 MiB window, ~4x headroom),
+shared by the client region (rmapi_node) and the engine floor (rmapi_engine). Stock 580.196
+keeps 71 MiB.
+
+Hardware (4 dies, gm107_mclk=1): FB_GET_INFO_V2 heap 8125440 KiB (was 7863296, stock
+8315584); vramfill allocates 7905 MiB (was 7649) and ends rc 2 with 512 KiB reported free;
+cuprobe 20/20 across the dies; five back-to-back Inkling runs, text identical to the 1-die
+engine each time; no nvidia_rs fault/error/timeout lines in the kernel log.
+---
+ reports/kernel-module-codegen-validation.json |  4 ++--
+ src/nvidia/kernel/rmapi_engine.rs             | 11 ++++++++++-
+ src/nvidia/kernel/rmapi_node.rs               |  2 +-
+ 3 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 0db99e0..61e1e2b 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "3d81aceab38f53416c03eb2c0a49e2274be637d32f5f25fceeda6616df9be319",
+-  "module_sha256": "5a2bc400b0407ba4dddbc70be549480f52f3423db0e5dea51e6af7d6c15046e7",
++  "object_sha256": "24f1e7b9c3ea5ea5c63673546635c1ecd260407edc34e1c32ddc8f14e8c35ec4",
++  "module_sha256": "50aeed04cd9b573452381c74efb7b5710c1d074bf58b630f7c72d168f8cac6db",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index a290084..f552370 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -156,6 +156,15 @@ pub fn gm107_netlist_ref() -> Option<&'static [u8]> {
+     }
+ }
+ 
++/// The top of a legacy (GM10x) die kept from the client heap for the engine's own VRAM: the
++/// window between `total - reserve` and `total - 48 MiB` that `alloc_vram` hands out (instance
++/// blocks, rings, GR contexts, golden image, PMU, page tables). With page-table VRAM given back
++/// (`uvm_tree_free_page`) a 4-die Inkling 2 Mini run peaks near 50 MiB of it, so 256 MiB leaves
++/// ~4x headroom; it was 512 MiB (stock 580.196 keeps 71 MiB).
++pub(crate) fn legacy_engine_reserve(total: u64) -> u64 {
++    (total / 8).min(256 * 1024 * 1024)
++}
++
+ /// A block of the engine's VRAM window that was handed back: free when `root` is 0, held
+ /// while a bound channel may still walk page directory `root`; `bytes == 0` is an empty slot.
+ #[derive(Clone, Copy)]
+@@ -3529,7 +3538,7 @@ impl LiveEngine {
+         } else {
+             16 * 1024 * 1024 * 1024
+         };
+-        let reserved = (total / 8).min(512 * 1024 * 1024);
++        let reserved = legacy_engine_reserve(total);
+         self.vram_floor = total.saturating_sub(reserved);
+         self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
+         self.reset_mig_and_pmu_defaults(true);
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 7f26535..29679e3 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -905,7 +905,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
+         } else {
+             16 * 1024 * 1024 * 1024
+         };
+-        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
++        let reserved = crate::rmapi_engine::legacy_engine_reserve(total_vram);
+         let user_top = total_vram.saturating_sub(reserved);
+         let mut legacy_uuid = [0u8; 16];
+         let mut legacy_pci_dev_id = 0u32;
+-- 
+2.56.1
+

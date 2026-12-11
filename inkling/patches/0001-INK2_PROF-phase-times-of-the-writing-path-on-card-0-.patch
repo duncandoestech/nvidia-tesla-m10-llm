@@ -1,0 +1,256 @@
+From 2949d9963af0900f4700fc48f839411f607d0627 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:38:31 -0600
+Subject: [PATCH 01/20] INK2_PROF: phase times of the writing path on card 0,
+ drafter time
+
+---
+ ink2_v1.cu | 76 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 03ffbfe..3f00a03 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -48,6 +48,50 @@ __global__ void k_f2h43(const float* x, __half* y, size_t n) {   // p43
+     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) y[i] = __float2half(x[i]);
+ }
++
++// m10-opt: INK2_PROF=1, phase times of the writing path on card 0 by cudaEvents (no launch changes; not with INK2_GRAF)
++static const bool g_prof = getenv("INK2_PROF") != nullptr;
++static std::vector<std::pair<cudaEvent_t, int>> g_pev;
++static std::vector<cudaEvent_t> g_pfree;
++static double g_pacc[4][24], g_pgpu[4], g_phost[4], g_plast = 0;
++static long g_psteps[4], g_pall = 0;
++static double g_pdraft = 0;
++static long g_pndraft = 0;
++static const char* g_pname[24] = {"-", "embed", "mix+ctl", "norms", "qkv", "post/kv", "attn", "wo", "xchg1", "router",
++                                  "gate_up", "situ", "down", "xchg2", "dsfeat", "final+d2in", "head", "softcap/amax", "tail", "", "", "", "", ""};
++static inline void prof_mark(cudaStream_t st, int tag) {
++    cudaEvent_t e;
++    if (g_pfree.empty()) cudaEventCreate(&e); else { e = g_pfree.back(); g_pfree.pop_back(); }
++    cudaEventRecord(e, st);
++    g_pev.push_back({e, tag});
++}
++#define PM(K, tag) do { if (g_prof && (K).c == 0) prof_mark((K).st, tag); } while (0)
++static void prof_step(int T, double t_start) {
++    const int b = T == 1 ? 0 : T <= 4 ? 1 : T <= 16 ? 2 : 3;
++    for (size_t i = 1; i < g_pev.size(); ++i) {
++        float ms = 0;
++        cudaEventElapsedTime(&ms, g_pev[i - 1].first, g_pev[i].first);
++        g_pacc[b][g_pev[i].second] += ms;
++        g_pgpu[b] += ms;
++    }
++    if (g_plast > 0) g_phost[b] += (t_start - g_plast) * 1e3;
++    g_plast = now_s();
++    for (auto& e : g_pev) g_pfree.push_back(e.first);
++    g_pev.clear();
++    g_psteps[b]++;
++    if (++g_pall % 400) return;
++    static const char* bn[4] = {"T=1", "T=2-4", "T=5-16", "T>16"};
++    if (g_pndraft) std::fprintf(stderr, "PROF drafter calls %ld, %.3f ms a call\n", g_pndraft, g_pdraft / g_pndraft);
++    for (int k = 0; k < 4; ++k) {
++        if (!g_psteps[k]) continue;
++        const double n = g_psteps[k];
++        std::fprintf(stderr, "PROF %s steps %ld gpu %.3f ms/step, before-step gap %.3f ms", bn[k], g_psteps[k], g_pgpu[k] / n, g_phost[k] / n);
++        for (int t = 1; t < 19; ++t)
++            if (g_pacc[k][t] > 0) std::fprintf(stderr, " | %s %.3f", g_pname[t], g_pacc[k][t] / n);
++        std::fprintf(stderr, "\n");
++    }
++}
++
+ struct LW {   // one card's part of a physical layer
+     bool full = false;
+     int nrq = 0;
+@@ -1398,6 +1442,7 @@ struct Engine {
+                 xin[j] = K.XC[j];
+             }
+         }
++        PM(K, 2);
+         const float *nq, *nk, *nv;
+         if (!L.full && !loop) {
+             rms(K, xin[0], L.attn_norm, K.NQ, T, eps);
+@@ -1415,6 +1460,7 @@ struct Engine {
+             nk = K.NK;
+             nv = K.NV;
+         }
++        PM(K, 3);
+         const bool fzT = fuse && !stare && !dumping;   // p6b: the fused path for any T <= MAXT
+         const bool g3 = (f2 & 4) && nq != nk && L.cat.cols == N && (T == 1 || (t1tt_on && !win_seg));   // p22: the three inputs' matrices in one launch
+         if (g3) {
+@@ -1548,6 +1594,7 @@ struct Engine {
+             }
+         }
+         const float kconv = 1.0f / sqrtf((float) ((L.full ? 2 : 1) * NCONV + 1));
++        PM(K, 4);
+         const bool fz = fzT;   // p4e (p6b: any T)
+         float* hk = K.keep_hist ? K.hist + (size_t) slot * HISTS : nullptr;   // p5a: the window's inputs for the rollback
+         if (fz && T > 1) {
+@@ -1579,6 +1626,7 @@ struct Engine {
+         else
+             k_kv_store<<<(T * KVC + 255) / 256, 256, 0, K.st>>>(K.kcv, K.vcv, K.pos, !L.full, K.kc[slot], K.vc[slot], T, K.q8[slot]);
+         }
++        PM(K, 5);
+         if (!attn_old && !stare) {   // p4f: by KV head, 64 keys a block, the 3 query heads together (p5a: any T, grid z)
+             const KV8 q8 = K.q8[slot];
+             const bool q8k = kv8 && L.full, big = q8k && 2 * nparts > K.nparts_max;   // p18: K.part holds nparts_max parts a head: then 128 keys a part
+@@ -1637,10 +1685,12 @@ struct Engine {
+             k_attn_part<<<dim3(np, NH_C, T), 128, 0, K.st>>>(K.q, K.r, L.rel_bias, K.sink, K.kc[slot], K.vc[slot], K.pos, !L.full, K.part, np);
+             k_attn_comb<<<dim3(NH_C, T), 128, 0, K.st>>>(K.part, np, K.gate, K.ao, 0);
+         }
++        PM(K, 6);
+         if (T == 1 && !stare) gemv8_t1(K, L.wo, K.ao, segs({{N, K.ab}}));
+         else if (fzT) gemv8_t1T(K, L.wo, K.ao, QC, segs1(N, K.ab), T);   // p6c
+         else gemv8(K, L.wo, K.ao, QC, K.ab, N, T);
+         const int ip = slot < NPHYS ? slot : LS + (slot - NPHYS) % NCORE;
++        PM(K, 7);
+         if (fz) {   // p4e: the exchange, the post-convolution and the residual (or the block push) in one block
+             const unsigned xi = K.xidx++;
+             const int par = xi & 1;
+@@ -1667,6 +1717,7 @@ struct Engine {
+             k_add<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.cur, K.cur, K.A, T_N);
+         }
+         }
++        PM(K, 8);
+         // MoE
+         mix(K, states(K, K.cur), L.ffn_rq, 1, K.F, T);
+         const float* f = K.F;
+@@ -1686,6 +1737,7 @@ struct Engine {
+             k_route<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw);
+             k_jobs<<<1, MAXT * TOPK, 0, K.st>>>(K.topi, K.jobs, T);
+         }
++        PM(K, 9);
+         const int nj = T * TOPK;
+         if (L.ec.nfill) {   // p32: picked RAM experts into the layer's cache (the tables then point there; p34: or the scratch)
+             k_cache_assign<<<1, 32, 0, K.st>>>(L.ec, K.topi, nj, K.dtok, (const uint8_t**) L.gu_t, (const uint8_t**) L.dn_t);
+@@ -1708,7 +1760,9 @@ struct Engine {
+             k_mt_jobs<<<1, 128, 0, K.st>>>(K.topi, nj, K.mjobs, K.nmjobs);
+             k_fp4_mt<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
+                                                                          K.mjobs, K.nmjobs, K.GU, 2 * FF_C);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             k_fp4_mt<NC == 1 ? 9 : FF_C / 64, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
+                                                                   K.nmjobs, K.EY, N);
+         } else if (L.fp4 && !ilv) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles
+@@ -1718,7 +1772,9 @@ struct Engine {
+                                                                             L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
+             else k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0,
+                                                                             L.gu_s, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             constexpr int DNB = FF_C / 64, DNR = NC == 4 ? 32 : 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one; m10-4x: 5 x 32 with four)
+             if (r6wpb == 1) k_fp4_rows6<DNB, DNR, 1><<<dim3(N / DNR, nj), 32, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                           K.EY, N, perm, L.dn_t);
+@@ -1729,28 +1785,37 @@ struct Engine {
+         } else if (L.fp4 && !stare && !rows2) {   // p4b: contiguous tiles of 288 blocks a warp (INK2_FP4_ILV)
+             k_fp4_rows3<36, 8><<<dim3(2 * FF_C / 32, nj), 128, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
+                                                                        K.jobs, K.GU, 2 * FF_C);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             k_fp4_rows3<9, 32><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs, K.EY,
+                                                                  N);
+         } else if (L.fp4 && !stare) {
+             k_fp4_rows2<<<dim3(2 * FF_C / 8, nj), 256, N * 4, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, N, K.FN, N, 0, L.gu_s,
+                                                                     K.jobs, K.GU, 2 * FF_C);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             k_fp4_rows2<<<dim3(N / 8, nj), 256, FF_C * 4, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, FF_C, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                K.EY, N);
+         } else if (L.fp4) {
+             k_exp_rows<true><<<dim3(2 * FF_C / 8, nj), 256, N * 4, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, nullptr, 0, 2 * FF_C, N, K.FN, N,
+                                                                          0, L.gu_s, K.jobs, K.GU, 2 * FF_C);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             k_exp_rows<true><<<dim3(N / 8, nj), 256, FF_C * 4, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, nullptr, 0, N, FF_C, K.HH, FF_C, 1,
+                                                                     L.dn_s, K.jobs, K.EY, N);
+         } else {
+             k_exp_rows<false><<<dim3(2 * FF_C / 8, nj), 256, N * 4, K.st>>>(L.gu, (size_t) 2 * FF_C * N, L.gu_d, (size_t) 2 * FF_C * (N / 32),
+                                                                           2 * FF_C, N, K.FN, N, 0, nullptr, K.jobs, K.GU, 2 * FF_C, perm, L.gu_t);
++            PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
++            PM(K, 11);
+             k_exp_rows<false><<<dim3(N / 8, nj), 256, FF_C * 4, K.st>>>(L.dn, (size_t) N * FF_C, L.dn_d, (size_t) N * (FF_C / 32), N, FF_C,
+                                                                      K.HH, FF_C, 1, nullptr, K.jobs, K.EY, N, perm, L.dn_t);
+         }
++        PM(K, 12);
+         if (fz) {   // p4e: the experts' weighted sum, the exchange, the post-convolution and the residual in one block
+             const unsigned xi = K.xidx++;
+             const int par = xi & 1;
+@@ -1773,7 +1838,9 @@ struct Engine {
+             k_conv<<<(N + 127) / 128, 128, 0, K.st>>>(K.MO, N, K.sf[slot], L.f_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), K.F2, T);
+             k_add<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.cur, K.cur, K.F2, T_N);
+         }
++        PM(K, 13);
+         if ((ds_on || d2_on) && ds_feat_slot(slot) >= 0) ds_feat(K, K.D.feat, K.cur, ds_feat_slot(slot), T);   // p6 (p74)
++        PM(K, 14);
+         if (dumping && c == 0) {
+             CK(cudaStreamSynchronize(K.st));
+             dump_rows(d_lout[slot], K.cur, T);
+@@ -3260,6 +3327,7 @@ struct Engine {
+     // T tokens at positions n_past.. through both cards; logits of the last row (or of all rows) into h_logits
+     void forward_card(int c, int T, int nparts, bool all_rows) {
+         Card& K = cards[c];
++        const double prof_t0 = now_s();
+         CK(cudaSetDevice(K.dev));
+         if (T == 1 && !all_rows && !dumping && graf) {   // p4c: replay (or first capture) this parts bucket's graph
+             auto it = K.graphs.find(nparts);
+@@ -3280,17 +3348,21 @@ struct Engine {
+         if (dev_amax && want_logits)   // p47
+             CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4,
+                                  all_rows ? T : 1, cudaMemcpyDeviceToHost, K.st));
++        PM(K, 18);
+         CK(cudaStreamSynchronize(K.st));
++        if (g_prof && c == 0 && !(T == 1 && graf)) prof_step(T, prof_t0);
+     }
+     void forward_body(int c, int T, int nparts, bool all_rows) {
+         Card& K = cards[c];
+         K.xidx = 0;
++        PM(K, 0);
+         k_tick<<<1, 1, 0, K.st>>>(K.dtok);
+         CK(cudaMemcpyAsync(K.x0, h_x0, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
+         CK(cudaMemcpyAsync(K.pos, h_pos, T * 4, cudaMemcpyHostToDevice, K.st));
+         CK(cudaMemcpyAsync(K.tau, h_tau, T * 4, cudaMemcpyHostToDevice, K.st));
+         rms(K, K.x0, K.tok_norm, K.cur, T, eps);
+         raw_rows(K, K.x0, K.cur, T);   // p17
++        PM(K, 1);
+         K.nb = 0;
+         for (int p = 0; p < LS; ++p) layer(K, p, p, false, T, nparts);
+         copy(K, K.prel, K.cur, T);
+@@ -3317,10 +3389,12 @@ struct Engine {
+             ds_feat(K, K.D.feat, K.hx, 3, T);
+             d2_ingest(K, K.D.feat, K.pos, T, false);
+         }
++        PM(K, 15);
+         const int r0 = all_rows ? 0 : T - 1, nr = T - r0;
+         if (nr == 1 && !stare) gemv8_t1(K, K.out, K.hx + (size_t) r0 * N, segs({{NV_C, K.logits}}));
+         else if (fuse && !stare && !dumping) gemv8_t1T(K, K.out, K.hx + (size_t) r0 * N, N, segs1(NV_C, K.logits), nr);   // p6c
+         else gemv8(K, K.out, K.hx + (size_t) r0 * N, N, K.logits, NV_C, nr);
++        PM(K, 16);
+         row_raw = false;   // p76
+         if (s_invT > 0.0f && s_lnminp < 0.0f) {   // p76: min-p over both cards' halves of each row
+             k_softcap_g<<<(nr * NV_C + 255) / 256, 256, 0, K.st>>>(K.logits, NV_C, nr, softcap, 0.0f, 0, 0, 0);
+@@ -3340,6 +3414,7 @@ struct Engine {
+         CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4, nr,
+                              cudaMemcpyDeviceToHost, K.st));
+         }
++        PM(K, 17);
+     }
+     // p17: pictures. A request's image rows (ink2_vis: mtmd's projector output, n_embd f32 a row) and where they go: token ids
+     // from IMG_BASE name rows (img_map: first id, rows, offset into img_rows); the server makes the ids from the picture's
+@@ -4021,6 +4096,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
+             const double td = now_s();
+             d = e.d2_on ? e.d2_draft(next, std::min(mtp, max - (int) g.out.size())) : e.ds_draft(next, std::min(mtp, max - (int) g.out.size()));   // p74
+             g.draft_s += now_s() - td;
++            g_pdraft += (now_s() - td) * 1e3, ++g_pndraft;   // m10-opt
+         }
+         if ((int) d.size() > e.ctx - e.n_past - 1) d.resize(std::max(0, e.ctx - e.n_past - 1));
+         if (d.empty()) {
+-- 
+2.56.1
+

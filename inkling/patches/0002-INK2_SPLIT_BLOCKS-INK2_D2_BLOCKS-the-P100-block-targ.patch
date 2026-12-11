@@ -1,0 +1,63 @@
+From 11d3825c59d89bb706d2168c45f48ced8a5643f5 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:54:57 -0600
+Subject: [PATCH 02/20] INK2_SPLIT_BLOCKS / INK2_D2_BLOCKS: the P100 block
+ targets (112 / 224) as switches
+
+---
+ ink2_v1.cu | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 3f00a03..adcb244 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -261,6 +261,9 @@ struct Engine {
+     // p49: the writing path's weight kernels in smaller blocks (the same sums): gate_up threads, down warps, dense Q8S T = 1 warps
+     int r7tpb = getenv("INK2_R7TPB") ? atoi(getenv("INK2_R7TPB")) : 256;
+     int r6wpb = getenv("INK2_R6WPB") ? atoi(getenv("INK2_R6WPB")) : 4;
++    // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
++    int split_blocks = getenv("INK2_SPLIT_BLOCKS") ? std::max(1, atoi(getenv("INK2_SPLIT_BLOCKS"))) : 112;
++    int d2_blocks = getenv("INK2_D2_BLOCKS") ? std::max(1, atoi(getenv("INK2_D2_BLOCKS"))) : 224;
+     int g1wpb = getenv("INK2_G1WPB") ? atoi(getenv("INK2_G1WPB")) : 2;
+     bool ilv = getenv("INK2_FP4_ILV") != nullptr;   // p4d off: NVFP4 experts interleaved as in the file (the older kernels need it)
+     bool rows2 = getenv("INK2_ROWS2") != nullptr;   // p4b off: p4a's NVFP4 writing kernel
+@@ -1276,7 +1279,7 @@ struct Engine {
+     // p4a: T = 1, the rows of a (view of a) Q8S matrix to the segments' outputs
+     void gemv8_t1(Card& K, const Mat& m, const float* x, const Segs& sg) {
+         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
+-        const int S = blocks >= 112 ? 1 : std::min(nch, (112 + blocks - 1) / blocks);
++        const int S = blocks >= split_blocks ? 1 : std::min(nch, (split_blocks + blocks - 1) / blocks);   // m10-opt: 112 = 2 a P100 SM
+         if (g1w == 1 || g1w == 2 || g1w == 4) {   // p53: a warp's rows with all S parts
+             const int rpb = 8 * g1w;
+             if (g1w == 1) k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+@@ -1294,7 +1297,7 @@ struct Engine {
+     }
+     void gemv8_t1T(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, int T) {
+         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
+-        const int S = blocks >= 112 ? 1 : std::min(nch, (112 + blocks - 1) / blocks);
++        const int S = blocks >= split_blocks ? 1 : std::min(nch, (split_blocks + blocks - 1) / blocks);   // m10-opt: 112 = 2 a P100 SM
+         const dim3 g(blocks, S);
+         if (t1tt_on) switch (T) {   // p9
+             case 2: return t1tt<2>(K, m, x, ldx, sg, g, S);
+@@ -1489,7 +1492,7 @@ struct Engine {
+                 g.x = pd[i].x;
+                 g.rows = pd[i].m.rows;
+                 g.blocks = (g.rows + G1_BR - 1) / G1_BR;
+-                g.S = g.blocks >= 112 ? 1 : std::min(nch, (112 + g.blocks - 1) / g.blocks);   // gemv8_t1's split
++                g.S = g.blocks >= split_blocks ? 1 : std::min(nch, (split_blocks + g.blocks - 1) / g.blocks);   // gemv8_t1's split
+                 g.b0 = b0;
+                 g.p0 = p0;
+                 g.c0 = c0;
+@@ -2168,7 +2171,7 @@ struct Engine {
+             return;
+         }
+         const int rb = (m.rows + 255) / 256;
+-        int nch = std::max(1, std::min((224 + rb - 1) / rb, (m.cols + D2PC - 1) / D2PC));
++        int nch = std::max(1, std::min((d2_blocks + rb - 1) / rb, (m.cols + D2PC - 1) / D2PC));   // m10-opt: 224 = 4 a P100 SM
+         int cch = ((m.cols + nch - 1) / nch + 31) / 32 * 32;
+         nch = (m.cols + cch - 1) / cch;
+         if (nch > 1 && (size_t) nch * TT * m.rows > K.D2.partn) {   // fewer chunks, as many as the buffer holds
+-- 
+2.56.1
+

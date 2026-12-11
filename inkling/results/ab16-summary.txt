@@ -1,0 +1,7 @@
+== d2s (-e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DRAFTER=dflash2 -e INK2_D2_SPLIT=1)
+  d2s-r1 fresh write 21.7 read 22.3 draft 493/669
+  d2s-r2 fresh write 21.1 read 29.9 draft 469/657
+== dsb (-e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DRAFTER=dspark -e INK2_DS_SPLIT=1)
+  dsb-r1 fresh write 22.6 read 26.4 draft 321/608
+  dsb-r2 fresh write 22.8 read 42.2 draft 326/620
+ab16 DONE

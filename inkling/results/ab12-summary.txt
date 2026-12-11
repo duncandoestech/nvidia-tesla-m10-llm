@@ -1,0 +1,7 @@
+== tw1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=3 -e INK2_DS_SPLIT=1)
+  tw1-r1 fresh write 22.2 read 25.3 draft 334/602
+  tw1-r2 fresh write 22.1 read 44.1 draft 334/628
+== tw0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=3 -e INK2_DS_SPLIT=1 -e INK2_CTL_TW=0)
+  tw0-r1 fresh write 21.3 read 27.9 draft 334/646
+  tw0-r2 fresh write 22.6 read 44.8 draft 430/733
+ab12 DONE

@@ -1,0 +1,31 @@
+From de446a1e33191c63b758eb7c3dd8089730d5a540 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:18:45 -0600
+Subject: [PATCH 18/20] NOTES: final check, DFlash 2 split result
+
+---
+ NOTES-m10-opt.md | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/NOTES-m10-opt.md b/NOTES-m10-opt.md
+index d4327a7..006883a 100644
+--- a/NOTES-m10-opt.md
++++ b/NOTES-m10-opt.md
+@@ -25,9 +25,14 @@ bit for bit against the kernel they replace.
+ | window GEMV, fewer registers, T = 2-3 (k_gemv8_t1TTr) | INK2_T1TTR (on) | 63.2 vs 63.7 ms/step, 22.6/22.9 |
+ | router matrix 2 rows a block (k_gemv32_rowsR<2>) | INK2_R32R (on) | bench: T=3 38 -> 26 us |
+ 
++Final check (build ink2_v4x, best settings): fresh 22.6 / 22.8 t/s (start 17.8), 62.7 ms a verify step (start 99.9), read30k 128.9 / 127.8 (start 128.6),
++writing after the 30k read 17.4 / 15.2 (start 15.4), smoke same text as 1-die.
++
+ Reading (read30k) is unchanged (~126-129 t/s): these are writing-path changes.
+ 
+ ## What did not help
++- DFlash 2 with its FFN split the same way (INK2_D2_SPLIT=1, kept as a switch): 100 -> 80 ms a step and 44 % of tokens drafted,
++  but 21.1-21.7 t/s fresh write against DSpark at 22.6-22.8 (DSpark stays).
+ - k_fp4_mts for gate_up (slower than rows7 per pick).
+ - Pairs of picks of one expert for gate_up (k_fp4_rows7p, bench only): same bits, but a paired job costs ~2 single jobs.
+   The expert kernels are instruction bound on the M10 (~5 instructions a weight, near the die's issue rate), not memory bound.
+-- 
+2.56.1
+

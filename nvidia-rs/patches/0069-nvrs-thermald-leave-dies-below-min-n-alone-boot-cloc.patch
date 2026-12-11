@@ -1,0 +1,56 @@
+From 519ced6ac6e6d0981b91a8c1a47856e675244744 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:48:09 -0600
+Subject: [PATCH 69/74] nvrs-thermald: leave dies below min-n alone (boot
+ clocks are N 19-21, not only 19)
+
+---
+ tools/host/nvrs/README.md        | 2 +-
+ tools/host/nvrs/nvrs_thermald.py | 5 +++--
+ tools/host/nvrs/tests.sh         | 1 +
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/tools/host/nvrs/README.md b/tools/host/nvrs/README.md
+index ad35ff5..e704196 100644
+--- a/tools/host/nvrs/README.md
++++ b/tools/host/nvrs/README.md
+@@ -6,7 +6,7 @@
+   (45) while at or below `--cool` (78 C), drops 1 step at `--hot` (85 C) then waits `--settle`
+   (8 s) for the temperature to follow before the next step, goes to `--min-n`
+   (30) at `--crit` (89 C) or after 3 bad temperature readings. Leaves dies that have not run a
+-  job yet (N < 20) alone. The driver has no power cap on GM107, so run this whenever clocks
++  job yet (N below `--min-n`; boot clocks are N 19-21) alone. The driver has no power cap on GM107, so run this whenever clocks
+   are raised.
+ - `tests.sh`: both tools against a fake sysfs tree. Stdlib Python only.
+ - Install: copy the .py files to /usr/local/sbin and the units to /etc/systemd/system.
+diff --git a/tools/host/nvrs/nvrs_thermald.py b/tools/host/nvrs/nvrs_thermald.py
+index ceb1fa7..992fb5c 100644
+--- a/tools/host/nvrs/nvrs_thermald.py
++++ b/tools/host/nvrs/nvrs_thermald.py
+@@ -75,8 +75,9 @@ def pass_once(args, state):
+                 st["gone_logged"] = True
+             continue
+         st["gone_logged"] = False
+-        if n < 20:
+-            # Die not in its working clock state yet; driver would EBUSY.
++        if n < args.min_n:
++            # Die not started yet: boot clocks are N 19-21 until its first job raises it
++            # to N 37, and this governor never sets anything below min-n itself.
+             if not st["waiting"]:
+                 print(f"die {short(die)} waiting for first job", flush=True)
+                 st["waiting"] = True
+diff --git a/tools/host/nvrs/tests.sh b/tools/host/nvrs/tests.sh
+index 8b3eb8f..c70869c 100644
+--- a/tools/host/nvrs/tests.sh
++++ b/tools/host/nvrs/tests.sh
+@@ -87,6 +87,7 @@ therm_case "case3b temp 86 N 45 -> 44 (hot -1)"            "86 x" "45 cfg=1" "44
+ therm_case "case3c temp 90 N 45 -> 30 (crit -> min-n)"     "90 x" "45 cfg=1" "30"
+ therm_case "case3d temp 80 N 44 -> 44 (hold)"              "80 x" "44 cfg=1" "44"
+ therm_case "case3e N 19 -> unchanged (die not started)"    "60 x" "19 cfg=1" "19"
++therm_case "case3e2 N 21 boot clock -> unchanged"          "60 x" "21 cfg=1" "21"
+ 
+ # 3h: settle. Hot for 1.5 s at a 0.1 s interval with --settle 8 -> one step only (45 -> 44);
+ #     with --settle 0 it keeps stepping down to min-n.
+-- 
+2.56.1
+

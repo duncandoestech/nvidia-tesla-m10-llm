@@ -1,0 +1,113 @@
+From ad638f5c2c9f5f04bed0b733dd94da0b5b76d029 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:46:45 -0600
+Subject: [PATCH 06/20] controllers down: grid T first (INK2_CTL_TF); router
+ matrix x by __ldg (INK2_R32LDG); same sums
+
+---
+ ink2_fuse.cuh |  4 ++--
+ ink2_kern.cuh | 26 ++++++++++++++++++++++++--
+ ink2_v1.cu    |  5 +++++
+ 3 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/ink2_fuse.cuh b/ink2_fuse.cuh
+index e3288ab..e7a70d9 100644
+--- a/ink2_fuse.cuh
++++ b/ink2_fuse.cuh
+@@ -114,9 +114,9 @@ __global__ void __launch_bounds__(256) k_ctrl_down1x(Ctl3 A) {
+     if (threadIdx.x == 0) A.g[j][r] = dx * (1.0f / sqrtf(sx / N + 1e-6f)) + dm * (1.0f / sqrtf(sm / N + 1e-6f));
+ }
+ // k_ctrl_downT for the three controllers: grid (RANK, T, 3)
+-__global__ void __launch_bounds__(256) k_ctrl_downTx(Ctl3 A) {
++__global__ void __launch_bounds__(256) k_ctrl_downTx(Ctl3 A, int tf = 0) {   // m10-opt: tf, grid (T, RANK, 3): a row's T blocks together (L2)
+     __shared__ float red[32];
+-    const int r = blockIdx.x, t = blockIdx.y, j = blockIdx.z;
++    const int r = tf ? blockIdx.y : blockIdx.x, t = tf ? blockIdx.x : blockIdx.y, j = blockIdx.z;
+     const float *x = A.x[j] + (size_t) t * N, *m = A.m[j] + (size_t) t * N;
+     float sx = 0, sm = 0, dx = 0, dm = 0;
+     const float* w = A.W[j] + (size_t) r * 2 * N;
+diff --git a/ink2_kern.cuh b/ink2_kern.cuh
+index 6ccfb9e..395f1aa 100644
+--- a/ink2_kern.cuh
++++ b/ink2_kern.cuh
+@@ -1040,6 +1040,28 @@ __global__ void __launch_bounds__(256) k_gemv32_rows(const float* __restrict__ W
+         if (threadIdx.x == 0) y[(size_t) t * ldy + r] = v;
+     }
+ }
++// m10-opt: x by the read-only cache (Maxwell does not keep global loads in L1); the same sums
++__global__ void __launch_bounds__(256) k_gemv32_rows_ldg(const float* __restrict__ W, int cols, const float* x, int ldx, float* y, int ldy, int T) {
++    __shared__ float red[32];
++    const int r = blockIdx.x;
++    const float* w = W + (size_t) r * cols;
++    float acc[MAXT];
++#pragma unroll
++    for (int t = 0; t < MAXT; ++t) acc[t] = 0;
++    for (int c = threadIdx.x * 4; c < cols; c += blockDim.x * 4) {
++        const float4 wv = __ldg((const float4*) (w + c));
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) {
++            if (t >= T) break;
++            const float4 xv = __ldg((const float4*) (x + (size_t) t * ldx + c));
++            acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
++        }
++    }
++    for (int t = 0; t < T; ++t) {
++        const float v = block_sum(acc[t], red);
++        if (threadIdx.x == 0) y[(size_t) t * ldy + r] = v;
++    }
++}
+ // the loop controller's gain and forget (64 -> N each, F32) and x' = (x - tanh(f) x) + tanh(g) m in one: a warp per output column
+ __global__ void __launch_bounds__(256) k_ctrl_gf(const float* __restrict__ Wg, const float* __restrict__ Wf, const float* g64, const float* x,
+                                                  const float* m, int ldm, float* y, int T) {
+@@ -2721,9 +2743,9 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
+     }
+ }
+ // k_ctrl_down1 for T rows (grid y = t)
+-__global__ void __launch_bounds__(256) k_ctrl_downT(const float* __restrict__ W, const float* x, const float* m, float* g64) {
++__global__ void __launch_bounds__(256) k_ctrl_downT(const float* __restrict__ W, const float* x, const float* m, float* g64, int tf = 0) {
+     __shared__ float red[32];
+-    const int r = blockIdx.x, t = blockIdx.y;
++    const int r = tf ? blockIdx.y : blockIdx.x, t = tf ? blockIdx.x : blockIdx.y;   // m10-opt: tf, grid (T, RANK)
+     x += (size_t) t * N;
+     m += (size_t) t * N;
+     float sx = 0, sm = 0, dx = 0, dm = 0;
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 01e0e75..08abc77 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -265,6 +265,8 @@ struct Engine {
+     int r7tpb = getenv("INK2_R7TPB") ? atoi(getenv("INK2_R7TPB")) : 256;
+     int r6wpb = getenv("INK2_R6WPB") ? atoi(getenv("INK2_R6WPB")) : 4;
+     // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
++    bool r32ldg = getenv("INK2_R32LDG") ? atoi(getenv("INK2_R32LDG")) != 0 : true;   // m10-opt: the router matrix reads x by __ldg
++    bool ctl_tf = getenv("INK2_CTL_TF") ? atoi(getenv("INK2_CTL_TF")) != 0 : true;   // m10-opt: controllers down, grid T first
+     bool mts_on = getenv("INK2_MTS") ? atoi(getenv("INK2_MTS")) != 0 : true;   // m10-opt: k_fp4_mts for draft windows
+     int split_blocks = getenv("INK2_SPLIT_BLOCKS") ? std::max(1, atoi(getenv("INK2_SPLIT_BLOCKS"))) : 112;
+     int d2_blocks = getenv("INK2_D2_BLOCKS") ? std::max(1, atoi(getenv("INK2_D2_BLOCKS"))) : 224;
+@@ -1368,6 +1370,7 @@ struct Engine {
+     void control(Card& K, const LW& L, int j, const float* x, const float* m, float* out, int T) {
+         if (fuse && !stare && !dumping) {   // p4e: the rms of x and m inside the down projection (p6b: T rows)
+             if (T == 1) k_ctrl_down1<<<RANK, 256, 0, K.st>>>(L.c_down[j], x, m, K.g64);
++            else if (ctl_tf) k_ctrl_downT<<<dim3(T, RANK), 256, 0, K.st>>>(L.c_down[j], x, m, K.g64, 1);   // m10-opt
+             else k_ctrl_downT<<<dim3(RANK, T), 256, 0, K.st>>>(L.c_down[j], x, m, K.g64);
+             k_ctrl_gf<<<N / 8, 256, 0, K.st>>>(L.c_gain[j], L.c_forget[j], K.g64, x, m, N, out, T);
+             return;
+@@ -1441,6 +1444,7 @@ struct Engine {
+                 A.y[j] = K.XC[j];
+             }
+             if (T == 1) k_ctrl_down1x<<<dim3(RANK, 3), 256, 0, K.st>>>(A);
++            else if (ctl_tf) k_ctrl_downTx<<<dim3(T, RANK, 3), 256, 0, K.st>>>(A, 1);   // m10-opt: the same sums, each weight row once from DRAM
+             else k_ctrl_downTx<<<dim3(RANK, T, 3), 256, 0, K.st>>>(A);
+             k_ctrl_gfx<<<dim3(N / 8, 3), 256, 0, K.st>>>(A, T);
+             for (int j = 0; j < 3; ++j) xin[j] = K.XC[j];
+@@ -1739,6 +1743,7 @@ struct Engine {
+         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
+         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
+         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
++        else if (r32ldg) k_gemv32_rows_ldg<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);   // m10-opt
+         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
+         PM(K, 21);
+         if (f2r) {
+-- 
+2.56.1
+

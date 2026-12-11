@@ -1,0 +1,10 @@
+e0443fd legacy fifo/rmapi: GM107 channels, runlists and USERD
+a281c6e pre-gsp/gm107: boot FECS/GPCCS non-secure from the GM10x GR netlist
+bringup note 4c470001 00000018
+bringup note 4c470002 00000001
+bringup note 4c470005 00000011
+bringup note 4c470003 00000000
+bringup note 4c470007 00000014
+bringup note 4c470004 0001a800
+bringup note 4c470002 00000002
+bringup note 4c470002 00000003

@@ -1,0 +1,6 @@
+== graf1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1)
+  graf1-r1 fresh write 19.5 read 27.4 draft 301/573
+  graf1-r2 fresh write 19.8 read 46.6 draft 366/657
+PROF drafter calls 858, 13.391 ms a call; DSpark block 11.005 ms (4.0 rows), 1.64 steps a call at 1.422 ms
+PROF T=2-4 steps 390 gpu 121.603 ms/step, before-step gap 87.559 ms | embed 0.031 | mix+ctl 7.542 | norms 0.649 | qkv 8.
+ab7 DONE

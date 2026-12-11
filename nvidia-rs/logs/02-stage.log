@@ -1,0 +1,58 @@
+
+=== 2026-12-02 00:46:05 firmware extraction (all pre-GSP families) from the 580.178.04 package
+5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b  /data/nvdriver-m10/NVIDIA-Linux-x86_64-580.178.04/kernel/nvidia/nv-kernel.o_binary
+85 records, 472613 bytes, sha256 681b0cee99790916693178bafef281d648113f6f653abb5a50ac9e43f803aecc
+gm20x.fw: 16 records, 150800 bytes, sha256 57a65111d17cb6c8bddd6dafb0603a16c0d0a5d6ac7f2c53db1d3ef95bd6d0ba
+gp100.fw: 10 records, 98216 bytes, sha256 b61c875bf3baeee493bc446c128b8f7a16ba86fe43c802fe41d5f4c4480e8f5c
+gp10x.fw: 10 records, 135376 bytes, sha256 f6c9c31d6321b3474c9bf54868ff8633d4143e671df880a70cfdbb16b02088c8
+FW_EXTRACT_OK
+total 876
+drwxrwxr-x+ 2 user user   4096 Dec  2 00:46 .
+drwxrwxr-x+ 3 user user   4096 Dec  2 00:46 ..
+-rw-rw-r--+ 1 user user 150800 Dec  2 00:46 gm20x.fw
+-rw-rw-r--+ 1 user user  98216 Dec  2 00:46 gp100.fw
+-rw-rw-r--+ 1 user user 135376 Dec  2 00:46 gp10x.fw
+-rw-rw-r--+ 1 user user 472613 Dec  2 00:46 gv100.fw
+total 844
+drwxr-xr-x. 2 root root     70 Dec  2 00:46 .
+drwxr-xr-x. 3 root root     24 Dec  2 00:46 ..
+-rw-r--r--. 1 root root 150800 Dec  2 00:46 gm20x.fw
+-rw-r--r--. 1 root root  98216 Dec  2 00:46 gp100.fw
+-rw-r--r--. 1 root root 135376 Dec  2 00:46 gp10x.fw
+-rw-r--r--. 1 root root 472613 Dec  2 00:46 gv100.fw
+
+=== 2026-12-02 00:46:07 stage 580.178.04 userspace into target/nv178 (visible in the guest as /repo/target/nv178)
+/data/nvdriver-m10/nvdriver/target/nv178/bin:
+total 1260
+drwxrwxr-x+ 2 user user    4096 Dec  2 00:46 .
+drwxrwxr-x+ 4 user user    4096 Dec  2 00:46 ..
+-rwxrwxr-x+ 1 user user   17912 Dec  2 00:46 cuprobe
+-rwxr-xr-x+ 1 user user 1244096 Dec  2 00:46 nvidia-smi
+
+/data/nvdriver-m10/nvdriver/target/nv178/lib:
+total 282052
+drwxrwxr-x+ 2 user user     4096 Dec  2 00:46 .
+drwxrwxr-x+ 4 user user     4096 Dec  2 00:46 ..
+lrwxrwxrwx. 1 user user       21 Dec  2 00:46 libcuda.so -> libcuda.so.580.178.04
+lrwxrwxrwx. 1 user user       21 Dec  2 00:46 libcuda.so.1 -> libcuda.so.580.178.04
+-rwxr-xr-x+ 1 user user 96284520 Dec  2 00:46 libcuda.so.580.178.04
+lrwxrwxrwx. 1 user user       27 Dec  2 00:46 libnvidia-cfg.so -> libnvidia-cfg.so.580.178.04
+lrwxrwxrwx. 1 user user       27 Dec  2 00:46 libnvidia-cfg.so.1 -> libnvidia-cfg.so.580.178.04
+-rwxr-xr-x+ 1 user user   395384 Dec  2 00:46 libnvidia-cfg.so.580.178.04
+lrwxrwxrwx. 1 user user       31 Dec  2 00:46 libnvidia-gpucomp.so -> libnvidia-gpucomp.so.580.178.04
+lrwxrwxrwx. 1 user user       31 Dec  2 00:46 libnvidia-gpucomp.so.1 -> libnvidia-gpucomp.so.580.178.04
+-rwxr-xr-x+ 1 user user 72265336 Dec  2 00:46 libnvidia-gpucomp.so.580.178.04
+lrwxrwxrwx. 1 user user       26 Dec  2 00:46 libnvidia-ml.so -> libnvidia-ml.so.580.178.04
+lrwxrwxrwx. 1 user user       26 Dec  2 00:46 libnvidia-ml.so.1 -> libnvidia-ml.so.580.178.04
+-rwxr-xr-x+ 1 user user  2291896 Dec  2 00:46 libnvidia-ml.so.580.178.04
+lrwxrwxrwx. 1 user user       28 Dec  2 00:46 libnvidia-nvvm.so -> libnvidia-nvvm.so.580.178.04
+lrwxrwxrwx. 1 user user       28 Dec  2 00:46 libnvidia-nvvm.so.1 -> libnvidia-nvvm.so.580.178.04
+lrwxrwxrwx. 1 user user       28 Dec  2 00:46 libnvidia-nvvm.so.4 -> libnvidia-nvvm.so.580.178.04
+-rwxr-xr-x+ 1 user user 78111720 Dec  2 00:46 libnvidia-nvvm.so.580.178.04
+lrwxrwxrwx. 1 user user       38 Dec  2 00:46 libnvidia-ptxjitcompiler.so -> libnvidia-ptxjitcompiler.so.580.178.04
+lrwxrwxrwx. 1 user user       38 Dec  2 00:46 libnvidia-ptxjitcompiler.so.1 -> libnvidia-ptxjitcompiler.so.580.178.04
+-rwxr-xr-x+ 1 user user 39422584 Dec  2 00:46 libnvidia-ptxjitcompiler.so.580.178.04
+
+=== 2026-12-02 00:46:07 guest test script
+
+=== 2026-12-02 00:46:07 done

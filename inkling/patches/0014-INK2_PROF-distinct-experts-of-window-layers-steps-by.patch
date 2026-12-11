@@ -1,0 +1,56 @@
+From e582c8d55e135d8c17d07d08ca90af29e0935662 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:38:30 -0600
+Subject: [PATCH 14/20] INK2_PROF: distinct experts of window layers, steps by
+ window size
+
+---
+ ink2_v1.cu | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index c530b9f..a6ce4da 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -68,7 +68,13 @@ static inline void prof_mark(cudaStream_t st, int tag) {
+ }
+ static thread_local bool g_pcap = false;   // a graph is being captured on this thread: no marks
+ #define PM(K, tag) do { if (g_prof && (K).c == 0 && !g_pcap) prof_mark((K).st, tag); } while (0)
++static int* g_pnj = nullptr;   // m10-opt: INK2_PROF, each window layer's distinct experts (pinned) and picks
++static int g_pnjp[256], g_pnjn = 0;
++static long g_pjobs = 0, g_ppicks = 0, g_pTh[MAXT + 1] = {};
+ static void prof_step(int T, double t_start) {
++    for (int i = 0; i < g_pnjn; ++i) g_pjobs += g_pnj[i], g_ppicks += g_pnjp[i];
++    g_pnjn = 0;
++    if (T <= MAXT) g_pTh[T]++;
+     const int b = T == 1 ? 0 : T <= 4 ? 1 : T <= 16 ? 2 : 3;
+     for (size_t i = 1; i < g_pev.size(); ++i) {
+         float ms = 0;
+@@ -86,6 +92,12 @@ static void prof_step(int T, double t_start) {
+     if (g_pndraft) std::fprintf(stderr, "PROF drafter calls %ld, %.3f ms a call; DSpark block %.3f ms (%.1f rows), %.2f steps a call at %.3f ms\n",
+                                 g_pndraft, g_pdraft / g_pndraft, g_pdsb / g_pndraft, (double) g_pdsr / g_pndraft, (double) g_pdsn / g_pndraft,
+                                 g_pdsn ? g_pdss / g_pdsn : 0.0);
++    if (g_ppicks) {
++        std::fprintf(stderr, "PROF window experts: picks %ld, distinct %ld (%.3f); steps by T:", g_ppicks, g_pjobs, (double) g_pjobs / g_ppicks);
++        for (int t = 1; t <= MAXT; ++t)
++            if (g_pTh[t]) std::fprintf(stderr, " %d:%ld", t, g_pTh[t]);
++        std::fprintf(stderr, "\n");
++    }
+     for (int k = 0; k < 4; ++k) {
+         if (!g_psteps[k]) continue;
+         const double n = g_psteps[k];
+@@ -1817,6 +1829,11 @@ struct Engine {
+             constexpr int DNB = FF_C / 64, DNR = NC == 4 ? 32 : 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one; m10-4x: 5 x 32 with four)
+             if (mts_on && T > 1 && !perm) {   // m10-opt: a window's down by expert once (k_fp4_mts, x in shared memory): the same bits as rows6
+                 k_mt_jobs<<<1, 128, 0, K.st>>>(K.topi, nj, K.mjobs, K.nmjobs);
++                if (g_prof && K.c == 0 && !g_pcap && g_pnjn < 256) {   // m10-opt: distinct experts of this window layer
++                    if (!g_pnj) CK(cudaHostAlloc((void**) &g_pnj, 256 * sizeof(int), cudaHostAllocPortable));
++                    g_pnjp[g_pnjn] = nj;
++                    CK(cudaMemcpyAsync(g_pnj + g_pnjn++, K.nmjobs, 4, cudaMemcpyDeviceToHost, K.st));
++                }
+                 k_fp4_mts<DNB, 1, 128, DNB><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s,
+                                                                              K.mjobs, K.nmjobs, K.EY, N, L.dn_t);
+             } else
+-- 
+2.56.1
+

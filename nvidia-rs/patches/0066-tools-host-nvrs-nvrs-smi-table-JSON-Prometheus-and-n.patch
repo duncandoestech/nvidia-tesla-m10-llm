@@ -1,0 +1,615 @@
+From e99b5d33be8c1b78c3bba74e45555d69dc88e66a Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:01:48 -0600
+Subject: [PATCH 66/74] tools/host/nvrs: nvrs-smi (table/JSON/Prometheus) and
+ nvrs-thermald clock governor for GM107
+
+nvrs_smi.py reads gm107_temp / gm107_gpc_n / gm107_busy per die;
+--prom writes a node_exporter textfile. nvrs_thermald.py keeps each die
+at --target-n while cool and steps it down when hot (no power cap under
+this driver on GM107). Tested on the test host: low-threshold run stepped
+die 03 from N37 to 30 under fma (batch 745 -> 896 ms), and back up
+once cool.
+---
+ tools/host/nvrs/README.md                 |  11 +
+ tools/host/nvrs/nvrs-smi-exporter.service |  11 +
+ tools/host/nvrs/nvrs-thermald.service     |  12 ++
+ tools/host/nvrs/nvrs_smi.py               | 232 ++++++++++++++++++++++
+ tools/host/nvrs/nvrs_thermald.py          | 154 ++++++++++++++
+ tools/host/nvrs/tests.sh                  | 129 ++++++++++++
+ 6 files changed, 549 insertions(+)
+ create mode 100644 tools/host/nvrs/README.md
+ create mode 100644 tools/host/nvrs/nvrs-smi-exporter.service
+ create mode 100644 tools/host/nvrs/nvrs-thermald.service
+ create mode 100755 tools/host/nvrs/nvrs_smi.py
+ create mode 100755 tools/host/nvrs/nvrs_thermald.py
+ create mode 100755 tools/host/nvrs/tests.sh
+
+diff --git a/tools/host/nvrs/README.md b/tools/host/nvrs/README.md
+new file mode 100644
+index 0000000..d302af8
+--- /dev/null
++++ b/tools/host/nvrs/README.md
+@@ -0,0 +1,11 @@
++# nvrs tools (GM107 / Tesla M10 under nvidia_rs)
++
++- `nvrs_smi.py`: table (`-l SECONDS` to repeat), `--json`, or `--prom FILE` for the
++  node_exporter textfile collector. Reads `gm107_temp`, `gm107_gpc_n`, `gm107_busy`.
++- `nvrs_thermald.py`: clock governor. Raises each die one step per interval to `--target-n`
++  (45) while at or below `--cool` (74 C), drops 2 steps at `--hot` (80 C), goes to `--min-n`
++  (30) at `--crit` (87 C) or after 3 bad temperature readings. Leaves dies that have not run a
++  job yet (N < 20) alone. The driver has no power cap on GM107, so run this whenever clocks
++  are raised.
++- `tests.sh`: both tools against a fake sysfs tree. Stdlib Python only.
++- Install: copy the .py files to /usr/local/sbin and the units to /etc/systemd/system.
+diff --git a/tools/host/nvrs/nvrs-smi-exporter.service b/tools/host/nvrs/nvrs-smi-exporter.service
+new file mode 100644
+index 0000000..1e7b68e
+--- /dev/null
++++ b/tools/host/nvrs/nvrs-smi-exporter.service
+@@ -0,0 +1,11 @@
++[Unit]
++Description=NVIDIA RS Tesla M10 exporter for node_exporter textfile collector
++After=local-fs.target
++
++[Service]
++Type=simple
++ExecStart=/usr/bin/python3 /usr/local/sbin/nvrs_smi.py --prom /var/lib/prometheus/node-exporter/nvrs.prom -l 5
++Restart=always
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/tools/host/nvrs/nvrs-thermald.service b/tools/host/nvrs/nvrs-thermald.service
+new file mode 100644
+index 0000000..f93510e
+--- /dev/null
++++ b/tools/host/nvrs/nvrs-thermald.service
+@@ -0,0 +1,12 @@
++[Unit]
++Description=NVIDIA RS Tesla M10 GPC clock governor
++After=local-fs.target
++
++[Service]
++Type=simple
++ExecStart=/usr/bin/python3 /usr/local/sbin/nvrs_thermald.py
++Restart=always
++RestartSec=5
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/tools/host/nvrs/nvrs_smi.py b/tools/host/nvrs/nvrs_smi.py
+new file mode 100755
+index 0000000..d7c9824
+--- /dev/null
++++ b/tools/host/nvrs/nvrs_smi.py
+@@ -0,0 +1,232 @@
++#!/usr/bin/env python3
++"""nvrs-smi: table / JSON / Prometheus textfile output for Tesla M10 dies
++exposed by the nvidia_rs driver.
++
++Dies are the PCI-address entries under <root>/sys/bus/pci/drivers/nvidia_rs/.
++Standard library only. Never crashes on a read error.
++"""
++
++import argparse
++import json
++import os
++import re
++import sys
++import time
++
++DIE_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
++ENGINES = ("gr", "gr_eng", "copy")
++
++# metric -> (help text, type)
++FAMILIES = {
++    "nvrs_die_up": ("Die files readable (1) or not (0).", "gauge"),
++    "nvrs_die_temp_celsius": ("Die temperature in degrees Celsius.", "gauge"),
++    "nvrs_die_gpc_n": ("GPC clock step N.", "gauge"),
++    "nvrs_die_clock_mhz": ("GPC clock in MHz (round(N*1032/37)).", "gauge"),
++    "nvrs_die_busy_samples_total": ("Busy sampler cumulative samples.", "counter"),
++    "nvrs_die_engine_busy_samples_total": (
++        'Busy sampler cumulative engine samples {engine="gr"|"gr_eng"|"copy"}.',
++        "counter",
++    ),
++}
++
++
++def discover(root):
++    """Sorted list of die PCI addresses under the nvidia_rs driver dir."""
++    path = os.path.join(root, "sys", "bus", "pci", "drivers", "nvidia_rs")
++    try:
++        names = [n for n in os.listdir(path) if DIE_RE.match(n)]
++    except OSError:
++        return []
++    return sorted(names)
++
++
++def dev_dir(root, die):
++    return os.path.join(root, "sys", "bus", "pci", "devices", die)
++
++
++def short(die):
++    """0000:03:00.0 -> 03"""
++    return die.split(":")[1]
++
++
++def read_first_int(path):
++    with open(path) as f:
++        tok = f.read().split()[0]
++    return int(tok, 10)
++
++
++def read_busy(path):
++    """Parse key=value tokens of gm107_busy; None when samples is absent."""
++    with open(path) as f:
++        toks = f.read().split()
++    vals = {}
++    for t in toks:
++        k, sep, v = t.partition("=")
++        if not sep:
++            continue
++        try:
++            vals[k] = int(v, 10)
++        except ValueError:
++            pass
++    return vals if "samples" in vals else None
++
++
++def read_die(root, die):
++    """One snapshot (temp, N, busy). Never raises."""
++    d = dev_dir(root, die)
++    row = {"die_full": die, "die": short(die), "temp": None,
++           "n": None, "mhz": None, "busy": None, "busy2": None}
++    try:
++        row["temp"] = read_first_int(os.path.join(d, "gm107_temp"))
++    except (OSError, ValueError, IndexError):
++        pass
++    try:
++        n = read_first_int(os.path.join(d, "gm107_gpc_n"))
++        row["n"] = n
++        row["mhz"] = int(round(n * 1032 / 37))
++    except (OSError, ValueError, IndexError):
++        pass
++    try:
++        row["busy"] = read_busy(os.path.join(d, "gm107_busy"))
++    except (OSError, ValueError, IndexError):
++        pass
++    return row
++
++
++def take(root, secs):
++    """Read all dies, sleep secs, then a second busy snapshot per die."""
++    rows = [read_die(root, die) for die in discover(root)]
++    if secs > 0:
++        time.sleep(secs)
++    for r in rows:
++        try:
++            r["busy2"] = read_busy(
++                os.path.join(dev_dir(root, r["die_full"]), "gm107_busy"))
++        except (OSError, ValueError, IndexError):
++            r["busy2"] = None
++    return rows
++
++
++def busy_pct(row, engine):
++    b1, b2 = row.get("busy"), row.get("busy2")
++    if not b1 or not b2:
++        return None
++    if engine not in b1 or engine not in b2:
++        return None
++    ds = b2["samples"] - b1["samples"]
++    if ds <= 0:
++        return None
++    return 100.0 * (b2[engine] - b1[engine]) / ds
++
++
++def print_table(rows):
++    print("DIE  TEMP  N  MHZ  GR%  COPY%")
++    for r in rows:
++        gr = busy_pct(r, "gr")
++        cp = busy_pct(r, "copy")
++        print("  ".join([
++            r["die"],
++            "-" if r["temp"] is None else str(r["temp"]),
++            "-" if r["n"] is None else str(r["n"]),
++            "-" if r["mhz"] is None else str(r["mhz"]),
++            "-" if gr is None else f"{gr:.1f}",
++            "-" if cp is None else f"{cp:.1f}",
++        ]))
++
++
++def to_json(rows):
++    out = []
++    for r in rows:
++        gr = busy_pct(r, "gr")
++        cp = busy_pct(r, "copy")
++        out.append({
++            "die": r["die"],
++            "temp": r["temp"],
++            "n": r["n"],
++            "mhz": r["mhz"],
++            "gr_busy_pct": None if gr is None else round(gr, 1),
++            "copy_busy_pct": None if cp is None else round(cp, 1),
++        })
++    return json.dumps(out, indent=2)
++
++
++def prom_text(rows):
++    fam = {name: [] for name in FAMILIES}
++    for r in rows:
++        die = r["die"]
++        b = r.get("busy")
++        up = r["temp"] is not None or r["n"] is not None or b is not None
++        fam["nvrs_die_up"].append(f'nvrs_die_up{{die="{die}"}} {1 if up else 0}')
++        if not up:
++            continue
++        if r["temp"] is not None:
++            fam["nvrs_die_temp_celsius"].append(
++                f'nvrs_die_temp_celsius{{die="{die}"}} {r["temp"]}')
++        if r["n"] is not None:
++            fam["nvrs_die_gpc_n"].append(f'nvrs_die_gpc_n{{die="{die}"}} {r["n"]}')
++        if r["mhz"] is not None:
++            fam["nvrs_die_clock_mhz"].append(
++                f'nvrs_die_clock_mhz{{die="{die}"}} {r["mhz"]}')
++        if b:
++            fam["nvrs_die_busy_samples_total"].append(
++                f'nvrs_die_busy_samples_total{{die="{die}"}} {b["samples"]}')
++            for e in ENGINES:
++                if e in b:
++                    fam["nvrs_die_engine_busy_samples_total"].append(
++                        f'nvrs_die_engine_busy_samples_total'
++                        f'{{die="{die}",engine="{e}"}} {b[e]}')
++    lines = []
++    for name, (help_text, typ) in FAMILIES.items():
++        if not fam[name]:
++            continue
++        lines.append(f"# HELP {name} {help_text}")
++        lines.append(f"# TYPE {name} {typ}")
++        lines.extend(fam[name])
++    return "\n".join(lines) + "\n"
++
++
++def write_prom(path, rows):
++    tmp = path + ".tmp"
++    with open(tmp, "w") as f:
++        f.write(prom_text(rows))
++    os.replace(tmp, path)
++
++
++def main():
++    ap = argparse.ArgumentParser(prog="nvrs-smi")
++    ap.add_argument("--sysfs-root", default="/", metavar="DIR",
++                    help="prefix for the sysfs tree (default: real /sys)")
++    ap.add_argument("-l", type=float, metavar="SECONDS", default=None,
++                    help="repeat every SECONDS seconds")
++    ap.add_argument("--json", action="store_true", help="JSON output")
++    ap.add_argument("--prom", metavar="FILE", default=None,
++                    help="write Prometheus textfile to FILE every interval")
++    args = ap.parse_args()
++
++    try:
++        if args.prom:
++            interval = args.l if args.l is not None else 5.0
++            while True:
++                try:
++                    rows = [read_die(args.sysfs_root, die)
++                            for die in discover(args.sysfs_root)]
++                    write_prom(args.prom, rows)
++                except OSError as e:
++                    print(f"prom write failed: {e}", file=sys.stderr)
++                time.sleep(interval)
++        interval = args.l if args.l is not None else 1.0
++        while True:
++            rows = take(args.sysfs_root, interval)
++            if args.json:
++                print(to_json(rows), flush=True)
++            else:
++                print_table(rows)
++                sys.stdout.flush()
++            if args.l is None:
++                break
++    except KeyboardInterrupt:
++        pass
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/host/nvrs/nvrs_thermald.py b/tools/host/nvrs/nvrs_thermald.py
+new file mode 100755
+index 0000000..9ce2049
+--- /dev/null
++++ b/tools/host/nvrs/nvrs_thermald.py
+@@ -0,0 +1,154 @@
++#!/usr/bin/env python3
++"""nvrs-thermald: GPC clock governor for Tesla M10 dies under nvidia_rs.
++
++Loop every --interval seconds; per die, lower N when hot, raise it slowly
++when cool, fail-safe to --min-n after 3 consecutive bad temp readings.
++Standard library only.
++"""
++
++import argparse
++import os
++import re
++import signal
++import sys
++import time
++
++DIE_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
++
++
++def discover(root):
++    path = os.path.join(root, "sys", "bus", "pci", "drivers", "nvidia_rs")
++    try:
++        names = [n for n in os.listdir(path) if DIE_RE.match(n)]
++    except OSError:
++        return []
++    return sorted(names)
++
++
++def dev_dir(root, die):
++    return os.path.join(root, "sys", "bus", "pci", "devices", die)
++
++
++def short(die):
++    return die.split(":")[1]
++
++
++def read_first_int(path):
++    with open(path) as f:
++        tok = f.read().split()[0]
++    return int(tok, 10)
++
++
++def set_n(args, die, d, old, new, reason, temp, st=None):
++    """Write N (unless --dry-run) and log the change. OSError: log and go on
++    (a failure repeated with the same value and errno is logged once)."""
++    label = f"die {short(die)}"
++    tpart = f"temp {temp}C " if temp is not None else ""
++    if args.dry_run:
++        print(f"{label} {tpart}N {old} -> {new} ({reason}) [dry-run]", flush=True)
++        return
++    try:
++        with open(os.path.join(d, "gm107_gpc_n"), "w") as f:
++            f.write(f"{new}\n")
++    except OSError as e:
++        key = (new, e.errno)
++        if st is None or st.get("last_err") != key:
++            print(f"{label} write {new} failed: {e}", flush=True)
++        if st is not None:
++            st["last_err"] = key
++        return
++    if st is not None:
++        st["last_err"] = None
++    print(f"{label} {tpart}N {old} -> {new} ({reason})", flush=True)
++
++
++def pass_once(args, state):
++    for die in discover(args.sysfs_root):
++        d = dev_dir(args.sysfs_root, die)
++        st = state.setdefault(die, {"strikes": 0, "waiting": False,
++                                    "gone_logged": False})
++        try:
++            n = read_first_int(os.path.join(d, "gm107_gpc_n"))
++        except (OSError, ValueError, IndexError):
++            if not st["gone_logged"]:
++                print(f"die {short(die)} gpc_n unreadable, skipping", flush=True)
++                st["gone_logged"] = True
++            continue
++        st["gone_logged"] = False
++        if n < 20:
++            # Die not in its working clock state yet; driver would EBUSY.
++            if not st["waiting"]:
++                print(f"die {short(die)} waiting for first job", flush=True)
++                st["waiting"] = True
++            continue
++        st["waiting"] = False
++        try:
++            temp = read_first_int(os.path.join(d, "gm107_temp"))
++            good = 0 < temp <= 125
++        except (OSError, ValueError, IndexError):
++            temp, good = None, False
++        if not good:
++            st["strikes"] += 1
++            if st["strikes"] >= 3 and n != args.min_n:
++                set_n(args, die, d, n, args.min_n, "fail-safe", None, st)
++            continue
++        st["strikes"] = 0
++        if n > args.target_n and temp < args.hot:
++            new, reason = args.target_n, "over target"
++        elif temp >= args.crit:
++            new, reason = args.min_n, "crit"
++        elif temp >= args.hot:
++            new, reason = max(args.min_n, n - args.step), "hot"
++        elif temp <= args.cool and n < args.target_n:
++            new, reason = n + 1, "cool"
++        else:
++            continue  # hold
++        new = max(args.min_n, min(args.target_n, new))
++        if new == n:
++            continue
++        set_n(args, die, d, n, new, reason, temp, st)
++
++
++def main():
++    ap = argparse.ArgumentParser(prog="nvrs-thermald")
++    ap.add_argument("--sysfs-root", default="/", metavar="DIR",
++                    help="prefix for the sysfs tree (default: real /sys)")
++    ap.add_argument("--interval", type=float, default=2.0, metavar="SECONDS")
++    ap.add_argument("--crit", type=int, default=87)
++    ap.add_argument("--hot", type=int, default=80)
++    ap.add_argument("--cool", type=int, default=74)
++    ap.add_argument("--step", type=int, default=2)
++    ap.add_argument("--target-n", type=int, default=45)
++    ap.add_argument("--min-n", type=int, default=30)
++    ap.add_argument("--dry-run", action="store_true",
++                    help="log decisions, never write")
++    ap.add_argument("--once", action="store_true", help="one pass then exit")
++    args = ap.parse_args()
++
++    if (args.min_n > args.target_n
++            or not (args.cool < args.hot < args.crit)
++            or args.min_n < 20
++            or args.target_n > 47):
++        print("invalid parameters: need min-n <= target-n, cool < hot < crit, "
++              "20 <= min-n, target-n <= 47", file=sys.stderr)
++        sys.exit(2)
++
++    def _bye(signum, frame):
++        sys.exit(0)
++
++    signal.signal(signal.SIGTERM, _bye)
++    signal.signal(signal.SIGINT, _bye)
++
++    state = {}
++    try:
++        while True:
++            pass_once(args, state)
++            if args.once:
++                break
++            time.sleep(args.interval)
++    except KeyboardInterrupt:
++        pass
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/host/nvrs/tests.sh b/tools/host/nvrs/tests.sh
+new file mode 100755
+index 0000000..0c7b557
+--- /dev/null
++++ b/tools/host/nvrs/tests.sh
+@@ -0,0 +1,129 @@
++#!/usr/bin/env bash
++# tests.sh — build a fake sysfs tree in a temp dir and exercise both tools.
++# Prints PASS/FAIL per case and a total. Exit 0 only if everything passes.
++set -u
++cd "$(dirname "$0")"
++
++ROOT=$(mktemp -d); trap 'rm -rf "$ROOT"' EXIT
++D1=0000:03:00.0
++D2=0000:04:00.0
++pass=0
++fail=0
++
++check() { # name expected actual
++  if [ "$2" = "$3" ]; then
++    echo "PASS: $1"
++    pass=$((pass+1))
++  else
++    echo "FAIL: $1 (expected '$2', got '$3')"
++    fail=$((fail+1))
++  fi
++}
++
++set_die() { # dierel temp gpc busy(empty=absent)
++  local d="$ROOT/sys/bus/pci/devices/$1"
++  printf '%s\n' "$2" > "$d/gm107_temp"
++  printf '%s\n' "$3" > "$d/gm107_gpc_n"
++  rm -f "$d/gm107_busy"
++  if [ -n "$4" ]; then printf '%s\n' "$4" > "$d/gm107_busy"; fi
++}
++
++first_field() { cut -d' ' -f1 "$1" | tr -d '\n'; }
++
++build_tree() {
++  rm -rf "$ROOT"
++  mkdir -p "$ROOT/sys/bus/pci/drivers/nvidia_rs"
++  mkdir -p "$ROOT/sys/bus/pci/devices/$D1" "$ROOT/sys/bus/pci/devices/$D2"
++  ln -s "../devices/$D1" "$ROOT/sys/bus/pci/drivers/nvidia_rs/$D1"
++  ln -s "../devices/$D2" "$ROOT/sys/bus/pci/drivers/nvidia_rs/$D2"
++  # die 03: temp 34, N 45 (cfg form), busy present
++  set_die "$D1" "34 raw20400=00000022 raw20460=badf5040" \
++    "45 cfg=00010000 coeff=00022d08 cfg2=0200f4f4 slowdown=41001d14 sel=00000001 pwm=00000024" \
++    "samples=123456 gr=40000 gr_eng=41000 copy=900 period_us=2000"
++  # die 04: temp 50, N 41, busy file missing (older driver)
++  set_die "$D2" "50 raw20400=00000032" "41 cfg=00010000 coeff=00022d08" ""
++}
++
++build_tree
++
++# ---------- case 1: smi --json shows both dies with right temp/N/MHz ----------
++json=$(python3 nvrs_smi.py --sysfs-root "$ROOT" --json)
++got=$(printf '%s' "$json" | python3 -c '
++import json, sys
++d = {r["die"]: r for r in json.load(sys.stdin)}
++print(len(d),
++      d["03"]["temp"], d["03"]["n"], d["03"]["mhz"],
++      d["04"]["temp"], d["04"]["n"], d["04"]["mhz"])')
++# MHz: round(45*1032/37)=1255 ; round(41*1032/37)=1144
++check "case1 json: 2 dies, temp/N/MHz correct" "2 34 45 1255 50 41 1144" "$got"
++
++# ---------- case 2: smi --prom writes all metric names ----------
++timeout 2 python3 nvrs_smi.py --sysfs-root "$ROOT" --prom "$ROOT/nvrs.prom" >/dev/null 2>&1
++for m in nvrs_die_up nvrs_die_temp_celsius nvrs_die_gpc_n nvrs_die_clock_mhz \
++         nvrs_die_busy_samples_total nvrs_die_engine_busy_samples_total; do
++  if grep -q "$m" "$ROOT/nvrs.prom"; then check "case2 prom contains $m" 0 0
++  else check "case2 prom contains $m" 0 1; fi
++done
++if grep -q '^# TYPE nvrs_die_up gauge' "$ROOT/nvrs.prom" \
++   && grep -q '^# TYPE nvrs_die_busy_samples_total counter' "$ROOT/nvrs.prom"; then
++  check "case2 prom has HELP/TYPE lines" 0 0
++else check "case2 prom has HELP/TYPE lines" 0 1; fi
++if grep -q 'die="03"' "$ROOT/nvrs.prom" && grep -q 'engine="gr_eng"' "$ROOT/nvrs.prom"; then
++  check "case2 prom has die/engine labels" 0 0
++else check "case2 prom has die/engine labels" 0 1; fi
++
++# ---------- case 3: thermald --once writes the right N ----------
++therm_case() { # name temp gpc expected [extra args]
++  local name="$1" temp="$2" gpc="$3" expected="$4"
++  shift 4
++  set_die "$D1" "$temp" "$gpc" "samples=1 gr=0 gr_eng=0 copy=0 period_us=2000"
++  set_die "$D2" "76 hold-die" "44 cfg=1" ""   # neutral: 74<76<80 -> hold
++  python3 nvrs_thermald.py --sysfs-root "$ROOT" --once "$@" >/dev/null 2>&1
++  check "$name" "$expected" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
++}
++
++therm_case "case3a temp 60 N 41 target 45 -> 42 (cool +1)" "60 x" "41 cfg=1" "42"
++therm_case "case3b temp 82 N 45 -> 43 (hot -2)"            "82 x" "45 cfg=1" "43"
++therm_case "case3c temp 90 N 45 -> 30 (crit -> min-n)"     "90 x" "45 cfg=1" "30"
++therm_case "case3d temp 76 N 44 -> 44 (hold)"              "76 x" "44 cfg=1" "44"
++therm_case "case3e N 19 -> unchanged (die not started)"    "60 x" "19 cfg=1" "19"
++
++# 3f: bad temp ("0 ...") three passes in a row -> fail-safe to min-n.
++#     One process with a short interval; strikes are per-process state.
++set_die "$D1" "0 raw20400=00000000" "45 cfg=1" ""
++set_die "$D2" "76 hold-die" "44 cfg=1" ""
++python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 >/dev/null 2>&1 &
++pid=$!
++sleep 1.5
++kill "$pid" 2>/dev/null || true
++wait "$pid" 2>/dev/null || true
++check "case3f temp 0 x3 passes -> 30 (fail-safe)" "30" \
++  "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
++
++# 3g: --dry-run never changes the file.
++therm_case "case3g --dry-run leaves file untouched" "60 x" "41 cfg=1" "41" --dry-run
++
++# ---------- extras: spec-mandated behaviors ----------
++# validation rejects bad combos with exit 2
++python3 nvrs_thermald.py --once --cool 80 --hot 79 >/dev/null 2>&1
++check "extra: bad cool/hot combo exits 2" "2" "$?"
++python3 nvrs_thermald.py --once --min-n 19 >/dev/null 2>&1
++check "extra: min-n < 20 exits 2" "2" "$?"
++python3 nvrs_thermald.py --once --target-n 48 >/dev/null 2>&1
++check "extra: target-n > 47 exits 2" "2" "$?"
++python3 nvrs_thermald.py --once --min-n 40 --target-n 35 >/dev/null 2>&1
++check "extra: min-n > target-n exits 2" "2" "$?"
++
++# plain table mode: die 04 has no busy file -> '-' in busy columns
++build_tree
++out=$(python3 nvrs_smi.py --sysfs-root "$ROOT")
++echo "$out" | head -1 | grep -q '^DIE  TEMP  N  MHZ  GR%  COPY%$' \
++  && check "extra: table header exact" 0 0 || check "extra: table header exact" 0 1
++row04=$(echo "$out" | grep '^04 ')
++[ "${row04##* }" = "-" ] && [ "$(echo "$row04" | awk '{print $5}')" = "-" ] \
++  && check "extra: missing busy prints '-' columns" 0 0 \
++  || check "extra: missing busy prints '-' columns" 0 1
++
++echo
++echo "TOTAL: $pass passed, $fail failed"
++[ "$fail" -eq 0 ]
+-- 
+2.56.1
+

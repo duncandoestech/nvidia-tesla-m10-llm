@@ -1,0 +1,397 @@
+From 03e2d3f529caba4e839df4ad3f669deafc6d8161 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:52:01 -0600
+Subject: [PATCH 15/20] router matrix: k_gemv32_rowsR<2> (2 rows a block, same
+ bits; INK2_R32R, on); experiments: rows7p pairs, rows7v float4 x (benches
+ only)
+
+---
+ g32bench.cu   |  37 +++++++++++++
+ g32r.cuh      |  38 ++++++++++++++
+ g7pbench.cu   |  66 ++++++++++++++++++++++++
+ ink2_kern.cuh |  38 ++++++++++++++
+ ink2_v1.cu    |   2 +
+ r7p.cuh       | 140 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 321 insertions(+)
+ create mode 100644 g32bench.cu
+ create mode 100644 g32r.cuh
+ create mode 100644 g7pbench.cu
+ create mode 100644 r7p.cuh
+
+diff --git a/g32bench.cu b/g32bench.cu
+new file mode 100644
+index 0000000..1d4a9a1
+--- /dev/null
++++ b/g32bench.cu
+@@ -0,0 +1,37 @@
++// g32bench.cu (m10-opt): the router's f32 matrix (128 x 2304) for T rows: k_gemv32_rows_ldg vs k_gemv32_rowsR (bits compared)
++#include "ink2_kern.cuh"
++#include <random>
++#include <vector>
++namespace ink2 {
++
++}
++using namespace ink2;
++template <class F> static float timeit(F f, int n = 300) {
++    cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
++    for (int i = 0; i < 10; ++i) f();
++    CK(cudaEventRecord(a)); for (int i = 0; i < n; ++i) f(); CK(cudaEventRecord(b)); CK(cudaEventSynchronize(b));
++    float ms = 0; CK(cudaEventElapsedTime(&ms, a, b)); return ms * 1000.0f / n;
++}
++int main() {
++    std::mt19937 g(5); std::normal_distribution<float> u(0.f, 1.f);
++    std::vector<float> hw((size_t) NE * N), hx((size_t) MAXT * N);
++    for (auto& v : hw) v = u(g) * 0.02f;
++    for (auto& v : hx) v = u(g);
++    float *W, *x, *y1, *y2;
++    CK(cudaMalloc(&W, hw.size() * 4)); CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMalloc(&y1, MAXT * NE * 4)); CK(cudaMalloc(&y2, MAXT * NE * 4));
++    CK(cudaMemcpy(W, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
++    for (int T : {1, 2, 3, 4, 8}) {
++        const float ta = timeit([&] { k_gemv32_rows_ldg<<<NE, 256>>>(W, N, x, N, y1, NE, T); });
++        std::printf("T=%d rows_ldg %6.1f us |", T, ta);
++        auto chk = [&] {
++            std::vector<uint32_t> a(T * NE), b(T * NE);
++            CK(cudaMemcpy(a.data(), y1, a.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
++            return a == b ? "bits same" : "BITS DIFFER";
++        };
++#define RR(R) { const float tr = timeit([&] { k_gemv32_rowsR<R><<<NE / R, 256>>>(W, N, x, N, y2, NE, T); }); CK(cudaDeviceSynchronize()); \
++                std::printf("  R%d %6.1f %s", R, tr, chk()); }
++        RR(1) RR(2) RR(4)
++        std::printf("\n");
++    }
++    return 0;
++}
+diff --git a/g32r.cuh b/g32r.cuh
+new file mode 100644
+index 0000000..ea12122
+--- /dev/null
++++ b/g32r.cuh
+@@ -0,0 +1,38 @@
++// m10-opt: k_gemv32_rows with RPB rows a block: x (by __ldg) read once for the RPB rows, every (row, t) sum by the same lanes in the
++// same order and reduced as block_sum does (all at once): the same bits. grid rows / RPB
++template <int RPB>
++__global__ void __launch_bounds__(256) k_gemv32_rowsR(const float* __restrict__ W, int cols, const float* x, int ldx, float* y, int ldy, int T) {
++    __shared__ float red[RPB * MAXT][8];
++    const int r0 = blockIdx.x * RPB, w = threadIdx.x >> 5, l = threadIdx.x & 31;
++    float acc[RPB][MAXT];
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) acc[r][t] = 0;
++    for (int c = threadIdx.x * 4; c < cols; c += 256 * 4) {
++        float4 wv[RPB];
++#pragma unroll
++        for (int r = 0; r < RPB; ++r) wv[r] = __ldg((const float4*) (W + (size_t) (r0 + r) * cols + c));
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) {
++            if (t >= T) break;
++            const float4 xv = __ldg((const float4*) (x + (size_t) t * ldx + c));
++#pragma unroll
++            for (int r = 0; r < RPB; ++r) acc[r][t] += wv[r].x * xv.x + wv[r].y * xv.y + wv[r].z * xv.z + wv[r].w * xv.w;
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) {
++            if (t >= T) break;
++            const float v = warp_sum(acc[r][t]);
++            if (l == 0) red[r * MAXT + t][w] = v;
++        }
++    __syncthreads();
++    for (int i = w; i < RPB * T; i += 8) {   // a warp a (row, t): its 8 warp sums as block_sum adds them
++        const int r = i / T, t = i % T;
++        const float s = warp_sum(l < 8 ? red[r * MAXT + t][l] : 0.0f);
++        if (l == 0) y[(size_t) t * ldy + r0 + r] = s;
++    }
++}
+diff --git a/g7pbench.cu b/g7pbench.cu
+new file mode 100644
+index 0000000..db64e8b
+--- /dev/null
++++ b/g7pbench.cu
+@@ -0,0 +1,66 @@
++// g7pbench.cu (m10-opt): window gate_up, rows7 per pick vs pairs of picks of one expert (k_pair_jobs + k_fp4_rows7p), bits compared
++#include "ink2_kern.cuh"
++#include <algorithm>
++#include <random>
++#include <vector>
++namespace ink2 {
++#include "r7p.cuh"
++}
++using namespace ink2;
++template <class F> static float timeit(F f, int n = 300) {
++    cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
++    for (int i = 0; i < 10; ++i) f();
++    CK(cudaEventRecord(a)); for (int i = 0; i < n; ++i) f(); CK(cudaEventRecord(b)); CK(cudaEventSynchronize(b));
++    float ms = 0; CK(cudaEventElapsedTime(&ms, a, b)); return ms * 1000.0f / n;
++}
++static void* rnd(size_t bytes, unsigned seed) {
++    std::vector<uint8_t> h(bytes); std::mt19937 g(seed);
++    for (auto& x : h) x = (uint8_t) (g() & 0x77);
++    void* d; CK(cudaMalloc(&d, bytes)); CK(cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice)); return d;
++}
++template <class T> static T* up(const std::vector<T>& v) { T* d; CK(cudaMalloc(&d, v.size() * sizeof(T))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
++int main() {
++    const size_t gu_e = (size_t) 2 * FF_C * (N / 64) * 36;
++    const uint8_t* gu = (const uint8_t*) rnd(gu_e * NE, 1);
++    std::mt19937 g(3); std::uniform_real_distribution<float> u(-1, 1);
++    std::vector<float> hx((size_t) MAXT * N), he(NE);
++    for (auto& v : hx) v = u(g);
++    for (auto& v : he) v = 0.5f + 0.5f * (u(g) + 1);
++    float* x = up(hx); float* esc = up(he);
++    const size_t yb = (size_t) MAXT * TOPK * 2 * FF_C * 4;
++    float *y, *y2; CK(cudaMalloc(&y, yb)); CK(cudaMalloc(&y2, yb));
++    PJob* pj; int* npj; CK(cudaMalloc(&pj, sizeof(PJob) * MAXT * TOPK)); CK(cudaMalloc(&npj, 4));
++    for (int T : {2, 3, 4, 6})
++        for (float p : {0.45f}) {
++            std::vector<int> topi(T * TOPK); std::mt19937 gg(100 + T);
++            for (int t = 0; t < T; ++t) {
++                std::vector<int> pick;
++                for (int k = 0; k < TOPK && t > 0; ++k)
++                    if ((gg() % 1000) < p * 1000) pick.push_back(topi[(t - 1) * TOPK + k]);
++                while ((int) pick.size() < TOPK) { int e = (int) (gg() % NE); if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e); }
++                for (int k = 0; k < TOPK; ++k) topi[t * TOPK + k] = pick[k];
++            }
++            std::vector<int> ds(topi); std::sort(ds.begin(), ds.end()); ds.erase(std::unique(ds.begin(), ds.end()), ds.end());
++            const int nj = T * TOPK;
++            std::vector<EJob> ej; for (int i = 0; i < nj; ++i) ej.push_back(EJob{i / TOPK, i % TOPK, topi[i]});
++            EJob* jd = up(ej); int* td = up(topi);
++            auto a = [&] { k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, jd, y, 2 * FF_C); };
++            auto b = [&] { k_pair_jobs<<<1, 128>>>(td, nj, pj, npj); k_fp4_rows7p<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, esc, pj, npj, y2, 2 * FF_C); };
++            auto c = [&] { k_pair_jobs<<<1, 128>>>(td, nj, pj, npj); k_fp4_rows7p<36, 4, 128><<<dim3(2 * FF_C / 32, nj), 128>>>(gu, gu_e, 2 * FF_C, x, N, esc, pj, npj, y2, 2 * FF_C); };
++            auto v = [&] { k_fp4_rows7v<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, jd, y2, 2 * FF_C); };
++            const float tv = timeit(v);
++            { CK(cudaMemset(y, 0, yb)); CK(cudaMemset(y2, 0, yb)); a(); v(); CK(cudaDeviceSynchronize());
++              std::vector<uint32_t> ha(yb / 4), hb(yb / 4);
++              CK(cudaMemcpy(ha.data(), y, yb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(hb.data(), y2, yb, cudaMemcpyDeviceToHost));
++              std::printf("   rows7v %6.1f us %s\n", tv, ha == hb ? "bits same" : "BITS DIFFER"); }
++            const float ta = timeit(a), tb = timeit(b), tc = timeit(c);
++            CK(cudaMemset(y, 0, yb)); CK(cudaMemset(y2, 0, yb)); a(); b(); CK(cudaDeviceSynchronize());
++            std::vector<uint32_t> ha(yb / 4), hb(yb / 4);
++            CK(cudaMemcpy(ha.data(), y, yb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(hb.data(), y2, yb, cudaMemcpyDeviceToHost));
++            int pairs = 0; CK(cudaMemcpy(&pairs, npj, 4, cudaMemcpyDeviceToHost));
++            std::printf("T=%d copy %.2f: %2d picks, %2d distinct (%.2f), %2d jobs | rows7 %6.1f us | pairs<256> %6.1f us %s | pairs<128> %6.1f us\n", T, p, nj,
++                        (int) ds.size(), (double) ds.size() / nj, pairs, ta, tb, ha == hb ? "bits same" : "BITS DIFFER", tc);
++            CK(cudaFree(jd)); CK(cudaFree(td));
++        }
++    return 0;
++}
+diff --git a/ink2_kern.cuh b/ink2_kern.cuh
+index f90a296..825432f 100644
+--- a/ink2_kern.cuh
++++ b/ink2_kern.cuh
+@@ -1062,6 +1062,44 @@ __global__ void __launch_bounds__(256) k_gemv32_rows_ldg(const float* __restrict
+         if (threadIdx.x == 0) y[(size_t) t * ldy + r] = v;
+     }
+ }
++// m10-opt: k_gemv32_rows with RPB rows a block: x (by __ldg) read once for the RPB rows, every (row, t) sum by the same lanes in the
++// same order and reduced as block_sum does (all at once): the same bits. grid rows / RPB
++template <int RPB>
++__global__ void __launch_bounds__(256) k_gemv32_rowsR(const float* __restrict__ W, int cols, const float* x, int ldx, float* y, int ldy, int T) {
++    __shared__ float red[RPB * MAXT][8];
++    const int r0 = blockIdx.x * RPB, w = threadIdx.x >> 5, l = threadIdx.x & 31;
++    float acc[RPB][MAXT];
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) acc[r][t] = 0;
++    for (int c = threadIdx.x * 4; c < cols; c += 256 * 4) {
++        float4 wv[RPB];
++#pragma unroll
++        for (int r = 0; r < RPB; ++r) wv[r] = __ldg((const float4*) (W + (size_t) (r0 + r) * cols + c));
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) {
++            if (t >= T) break;
++            const float4 xv = __ldg((const float4*) (x + (size_t) t * ldx + c));
++#pragma unroll
++            for (int r = 0; r < RPB; ++r) acc[r][t] += wv[r].x * xv.x + wv[r].y * xv.y + wv[r].z * xv.z + wv[r].w * xv.w;
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int t = 0; t < MAXT; ++t) {
++            if (t >= T) break;
++            const float v = warp_sum(acc[r][t]);
++            if (l == 0) red[r * MAXT + t][w] = v;
++        }
++    __syncthreads();
++    for (int i = w; i < RPB * T; i += 8) {   // a warp a (row, t): its 8 warp sums as block_sum adds them
++        const int r = i / T, t = i % T;
++        const float s = warp_sum(l < 8 ? red[r * MAXT + t][l] : 0.0f);
++        if (l == 0) y[(size_t) t * ldy + r0 + r] = s;
++    }
++}
+ // the loop controller's gain and forget (64 -> N each, F32) and x' = (x - tanh(f) x) + tanh(g) m in one: a warp per output column
+ __global__ void __launch_bounds__(256) k_ctrl_gf(const float* __restrict__ Wg, const float* __restrict__ Wf, const float* g64, const float* x,
+                                                  const float* m, int ldm, float* y, int T) {
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index a6ce4da..1512848 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -280,6 +280,7 @@ struct Engine {
+     // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
+     bool t1ttr_on = getenv("INK2_T1TTR") ? atoi(getenv("INK2_T1TTR")) != 0 : true;   // m10-opt: windows of 2-3 rows by k_gemv8_t1TTr (same bits)
+     int t1tts_min = getenv("INK2_T1TTS") ? atoi(getenv("INK2_T1TTS")) : 0;   // m10-opt: windows of at least this many rows stage x in shared memory (0 off)
++    bool r32r = getenv("INK2_R32R") ? atoi(getenv("INK2_R32R")) != 0 : true;   // m10-opt: the router matrix by k_gemv32_rowsR<2>
+     bool r32ldg = getenv("INK2_R32LDG") ? atoi(getenv("INK2_R32LDG")) != 0 : true;   // m10-opt: the router matrix reads x by __ldg
+     bool ctl_gf8 = getenv("INK2_CTL_GF8") ? atoi(getenv("INK2_CTL_GF8")) != 0 : true;   // m10-opt: gain and forget by k_ctrl_gf8 (same bits)
+     bool ctl_tw = getenv("INK2_CTL_TW") ? atoi(getenv("INK2_CTL_TW")) != 0 : true;   // m10-opt: controllers down by k_ctrl_downTW<4> (same bits)
+@@ -1770,6 +1771,7 @@ struct Engine {
+         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
+         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
+         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
++        else if (r32r) k_gemv32_rowsR<2><<<NE / 2, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);   // m10-opt: 2 rows a block, same bits
+         else if (r32ldg) k_gemv32_rows_ldg<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);   // m10-opt
+         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
+         PM(K, 21);
+diff --git a/r7p.cuh b/r7p.cuh
+new file mode 100644
+index 0000000..037553c
+--- /dev/null
++++ b/r7p.cuh
+@@ -0,0 +1,140 @@
++// m10-opt: a window's gate_up with each expert's picks in pairs: PJob = an expert and one or two picks (token, output row). k_pair_jobs
++// builds them (one block, nj <= MAXT * TOPK threads); k_fp4_rows7p decodes each weight once for both picks, each pick's sum exactly
++// as k_fp4_rows7 makes it (the same lanes, blocks and order): the same bits, about a third fewer expert reads in a window
++struct PJob { int e, t0, j0, t1, j1; };
++__global__ void k_pair_jobs(const int* topi, int nj, PJob* jobs, int* njobs) {
++    __shared__ int cnt, se[MAXT * TOPK];
++    const int i = threadIdx.x;
++    if (i == 0) cnt = 0;
++    if (i < nj) se[i] = topi[i];
++    __syncthreads();
++    if (i < nj) {
++        const int e = se[i];
++        int r = 0, nx = -1;
++        for (int j = 0; j < i; ++j) r += se[j] == e;
++        if (!(r & 1)) {
++            for (int j = i + 1; j < nj; ++j)
++                if (se[j] == e) { nx = j; break; }
++            const int s = atomicAdd(&cnt, 1);
++            jobs[s] = PJob{e, i / TOPK, i, nx < 0 ? -1 : nx / TOPK, nx};
++        }
++    }
++    __syncthreads();
++    if (i == 0) *njobs = cnt;
++}
++template <int NBLK, int LPR, int TPB>
++__global__ void __launch_bounds__(TPB) k_fp4_rows7p(const uint8_t* __restrict__ W, size_t estride, int rows, const float* x, int ldx,
++                                                    const float* escale, const PJob* jobs, const int* njobs, float* y, int ldy,
++                                                    const uint8_t* const* ET = nullptr) {
++    constexpr int COLS = NBLK * 64, BPL = NBLK / LPR, RPW = 32 / LPR;
++    __shared__ float xs[2][NBLK * 65];
++    __shared__ float tab[16], sct[256];
++    if ((int) blockIdx.y >= *njobs) return;
++    const PJob jb = jobs[blockIdx.y];
++    const bool two = jb.t1 >= 0;
++    const float* xr0 = x + (size_t) jb.t0 * ldx;
++    for (int i = threadIdx.x; i < COLS; i += TPB) xs[0][(i >> 6) * 65 + (i & 63)] = xr0[i];
++    if (two) {
++        const float* xr1 = x + (size_t) jb.t1 * ldx;
++        for (int i = threadIdx.x; i < COLS; i += TPB) xs[1][(i >> 6) * 65 + (i & 63)] = xr1[i];
++    }
++    if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
++    for (int i = threadIdx.x; i < 256; i += TPB) sct[i] = ue4m3((uint8_t) i);
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = (blockIdx.x * (TPB / 32) + warp) * RPW + lane / LPR;
++    if (row >= rows) return;
++    const uint8_t* EB = ET ? ET[jb.e] : W + (size_t) jb.e * estride;
++    const uint8_t* codes = EB + (size_t) row * NBLK * 32;
++    const uint32_t* scales = (const uint32_t*) (EB + (size_t) rows * NBLK * 32) + (size_t) row * NBLK;
++    float acc0 = 0, acc1 = 0;
++#pragma unroll 3
++    for (int k = 0; k < BPL; ++k) {
++        const int b = (lane % LPR) + LPR * k;
++        const uint4 c0 = __ldg((const uint4*) (codes + b * 32)), c1 = __ldg((const uint4*) (codes + b * 32 + 16));
++        const uint32_t sc = __ldg(scales + b);
++        const uint32_t q[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
++        const float* xv0 = xs[0] + b * 65;
++        const float* xv1 = xs[1] + b * 65;
++#pragma unroll
++        for (int sb = 0; sb < 4; ++sb) {
++            const float d = sct[(sc >> (8 * sb)) & 0xFFu];
++            float a0 = 0, a1 = 0;
++#pragma unroll
++            for (int hw = 0; hw < 2; ++hw) {
++                const uint32_t qq = q[sb * 2 + hw];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint32_t c = (qq >> (8 * j)) & 0xFFu;
++                    const int i = hw * 4 + j;
++                    const float lo = tab[c & 15], hi = tab[c >> 4];
++                    a0 += lo * xv0[sb * 16 + i] + hi * xv0[sb * 16 + i + 8];
++                    if (two) a1 += lo * xv1[sb * 16 + i] + hi * xv1[sb * 16 + i + 8];
++                }
++            }
++            acc0 += a0 * d;
++            if (two) acc1 += a1 * d;
++        }
++    }
++#pragma unroll
++    for (int o = LPR / 2; o; o >>= 1) {
++        acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
++        acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
++    }
++    if (lane % LPR == 0) {
++        y[(size_t) jb.j0 * ldy + row] = escale ? acc0 * escale[jb.e] : acc0;
++        if (two) y[(size_t) jb.j1 * ldy + row] = escale ? acc1 * escale[jb.e] : acc1;
++    }
++}
++// m10-opt: k_fp4_rows7 with fewer instructions a weight (Maxwell: the expert rows are issue bound):
++// x by float4 (rows of 68, 16-byte aligned); the same products and sums in the same order: the same bits
++template <int NBLK, int LPR, int TPB>
++__global__ void __launch_bounds__(TPB) k_fp4_rows7v(const uint8_t* __restrict__ W, size_t estride, int rows, const float* x, int ldx,
++                                                    int xbyjob, const float* escale, const EJob* jobs, float* y, int ldy, const int* perm = nullptr,
++                                                    const uint8_t* const* ET = nullptr) {
++    constexpr int COLS = NBLK * 64, BPL = NBLK / LPR, RPW = 32 / LPR;
++    __shared__ __align__(16) float xs[NBLK * 68];
++    __shared__ float tab[16], sct[256];
++    const int jy = perm ? perm[blockIdx.y] : blockIdx.y;
++    const EJob jb = jobs[jy];
++    const float* xr = x + (size_t) (xbyjob ? jy : jb.t) * ldx;
++    for (int i = threadIdx.x; i < COLS; i += TPB) xs[(i >> 6) * 68 + (i & 63)] = xr[i];
++    if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
++    for (int i = threadIdx.x; i < 256; i += TPB) sct[i] = ue4m3((uint8_t) i);
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = (blockIdx.x * (TPB / 32) + warp) * RPW + lane / LPR;
++    if (row >= rows) return;
++    const uint8_t* EB = ET ? ET[jb.e] : W + (size_t) jb.e * estride;
++    const uint8_t* codes = EB + (size_t) row * NBLK * 32;
++    const uint32_t* scales = (const uint32_t*) (EB + (size_t) rows * NBLK * 32) + (size_t) row * NBLK;
++    float acc = 0;
++#pragma unroll 3
++    for (int k = 0; k < BPL; ++k) {
++        const int b = (lane % LPR) + LPR * k;
++        const uint4 c0 = __ldg((const uint4*) (codes + b * 32)), c1 = __ldg((const uint4*) (codes + b * 32 + 16));
++        const uint32_t sc = __ldg(scales + b);
++        const uint32_t q[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
++        const float* xv = xs + b * 68;
++#pragma unroll
++        for (int sb = 0; sb < 4; ++sb) {
++            const float d = sct[(sc >> (8 * sb)) & 0xFFu];
++            float a = 0;
++#pragma unroll
++            for (int hw = 0; hw < 2; ++hw) {
++                const uint32_t qq = q[sb * 2 + hw];
++                const float4 X0 = *(const float4*) (xv + sb * 16 + hw * 4), X1 = *(const float4*) (xv + sb * 16 + hw * 4 + 8);
++                const float x0[4] = {X0.x, X0.y, X0.z, X0.w}, x1[4] = {X1.x, X1.y, X1.z, X1.w};
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint32_t c = (qq >> (8 * j)) & 0xFFu;
++                    a += tab[c & 15] * x0[j] + tab[c >> 4] * x1[j];
++                }
++            }
++            acc += a * d;
++        }
++    }
++#pragma unroll
++    for (int o = LPR / 2; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
++    if (lane % LPR == 0) y[(size_t) jy * ldy + row] = escale ? acc * escale[jb.e] : acc;
++}
+-- 
+2.56.1
+

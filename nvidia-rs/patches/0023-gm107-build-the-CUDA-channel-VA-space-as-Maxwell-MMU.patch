@@ -1,0 +1,1417 @@
+From ccdab5ebb432131d2fb16fdac2f1aeab2829bb47 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:34:06 -0600
+Subject: [PATCH 23/74] gm107: build the CUDA-channel VA space as Maxwell MMU
+ v1 (stock trace)
+
+The stock 580 mmiotrace shows CUDA GR channels use a 2-level GF100 page
+directory in VRAM (+0x200 = pdb & 0xffff_f000, no 0xc00), a 40-bit limit
+(+0x208 = 0xff_ffffffff) and 128K big pages, with no subcontext PDBs at
++0x2a0. Our CUDA channels were writing a Volta PDE3 root (pde3 | 0xc00 in
+sysmem, limit 0x1ffff, subcontext PDBs), which GM107 MMU cannot walk,
+so PBDMA never fetched the GPFIFO VA.
+
+- inst_pdb_words returns the arch-gated PDB words/limit; the five PDB
+  sites (uvm_bind_ce_channel, uvm_set_page_directory,
+  setup_golden_instance_block, init_scrub_ce, run_gm107_golden) use it,
+  and the Volta-only subcontext PDBs (+0x298/+0x2a0) are gated behind
+  !is_maxwell.
+- RAMFC: set +0x9c = 0x100 (fifo.rs initialize_ramfc and
+  channel_image ramfc_words); drop the nouveau-only +0xac/+0xb8/+0xfc
+  (stock writes nothing there); +0x30 stays 0x7ffff902 (stock DISABLED
+  ACQUIRE word).
+- fifo_vectors.rs digests regenerated from the gated build.
+---
+ src/nvidia/kernel/rmapi_engine.rs     |  168 ++--
+ src/nvidia/src/fifo.rs                |    3 +
+ src/nvidia/src/fifo_vectors.rs        | 1024 ++++++++++++-------------
+ src/nvidia/src/rmapi/channel_image.rs |    6 +-
+ src/nvidia/src/rmapi/channel_tests.rs |    6 +-
+ 5 files changed, 629 insertions(+), 578 deletions(-)
+
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index fc29015..23abf96 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -1203,6 +1203,28 @@ impl LiveEngine {
+         Some((pde3, pde0))
+     }
+ 
++    /// Instance-block PDB words + VA limit for a VRAM page directory, in the format
++    /// the arch's MMU actually reads (hwtest 16, stock GM107 mmiotrace).
++    ///
++    /// - Maxwell (`GM107`) MMU v1 GF100: target 0 (VRAM), not volatile, 128 KiB big
++    ///   pages (bit 11 CLEAR — `mmu_ctl` leaves the 128 KiB shift), 40-bit VA limit
++    ///   `0xff_ffffffff`. This is exactly `mmu_v1::encode_inst_pdb` with a 40-bit VA.
++    ///   The stock CUDA channels read `+0x200 = 0x00210000`, `+0x208 = 0xff_ffffffff`.
++    /// - Volta GV100 MMU v2: `| 0xc00` (VER2 bit 10 + 64 KiB bit 11), 45-bit limit.
++    ///
++    /// Returns `(word_200, word_204, limit_lo, limit_hi)`. On Maxwell the subcontext
++    /// PDBs at `+0x2a0` are NOT written (callers gate on `is_maxwell`).
++    #[inline]
++    fn inst_pdb_words(&self, pdb_phys: u64) -> (u32, u32, u32, u32) {
++        if self.arch_mode.is_maxwell() {
++            (((pdb_phys as u32) & 0xffff_f000), ((pdb_phys >> 32) as u32) & 0xff,
++             0xFFFF_FFFF, 0x0000_00ff)
++        } else {
++            (((pdb_phys as u32) & !0xfff) | 0xc00, (pdb_phys >> 32) as u32,
++             0xffff_ffff, 0x0001_ffff)
++        }
++    }
++
+     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
+     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
+     #[inline(never)]
+@@ -1222,6 +1244,13 @@ impl LiveEngine {
+             // Big-page shift from hardware `0x100c80` bit 0 (hwtest 4: the die runs 128
+             // KiB big pages, so the MMU reads PDE index `va>>27`, not the hardcoded
+             // `va>>26`). The small PT is sized from the same shift.
++            //
++            // hwtest 16 task 2: the GPFIFO/USERD PTEs written here use the GF100 /
++            // Maxwell-1 8-byte layout (`mmu_v1::encode_pte` = `_nv040780rm`
++            // `gmmuFmtInitPte_GM10X`), NOT the Volta VER2 layout the non-Maxwell
++            // branch below uses (`pte_flags = 0x01/0x0d`). The CUDA channel's GPFIFO
++            // is mapped through this branch (`channel_allocate` → `uvm_hw_map_range`);
++            // the USERD is sysmem reached via the RAMFC aperture, so it has no PTE.
+             let big_page_shift = self.maxwell_big_page_shift();
+             let pt_bytes = mmu_v1::small_pt_bytes(big_page_shift);
+             let total_pages = bytes.div_ceil(0x1000);
+@@ -1482,22 +1511,26 @@ impl LiveEngine {
+         self.pramin_zero(inst, 0x1000);
+         self.pramin_zero(mb, 0x1000);
+ 
+-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+-        let pdb_hi = (pde3 >> 32) as u32;
++        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
+         self.pramin_write32(inst + 0x200, pdb_lo);
+         self.pramin_write32(inst + 0x204, pdb_hi);
+-        self.pramin_write32(inst + 0x208, 0xffff_ffff);
+-        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
++        self.pramin_write32(inst + 0x208, limit_lo);
++        self.pramin_write32(inst + 0x20c, limit_hi);
+ 
+-        // Subcontext 0 valid with PDB.
+-        self.pramin_write32(inst + 0x298, 0x1);
+-        self.pramin_write32(inst + 0x29c, 0x0);
+-        self.pramin_write32(inst + 0x2a0, pdb_lo);
+-        self.pramin_write32(inst + 0x2a4, pdb_hi);
+-        for sc in 1..64u64 {
+-            let off = 0x2a0 + sc * 16;
+-            self.pramin_write32(inst + off, 1);
+-            self.pramin_write32(inst + off + 4, 1);
++        // Subcontext PDBs (+0x298 mask, +0x2a0 table) are a Volta GV100 MMU v2
++        // feature. Maxwell (GM107) MMU v1 has no subcontext PDBs — the stock driver
++        // writes nothing there (hwtest 16 trace).
++        if !self.arch_mode.is_maxwell() {
++            // Subcontext 0 valid with PDB.
++            self.pramin_write32(inst + 0x298, 0x1);
++            self.pramin_write32(inst + 0x29c, 0x0);
++            self.pramin_write32(inst + 0x2a0, pdb_lo);
++            self.pramin_write32(inst + 0x2a4, pdb_hi);
++            for sc in 1..64u64 {
++                let off = 0x2a0 + sc * 16;
++                self.pramin_write32(inst + off, 1);
++                self.pramin_write32(inst + off + 4, 1);
++            }
+         }
+ 
+         // RAMFC words matching `fifo::initialize_ramfc` + `fifo::userd_words` bit-for-bit.
+@@ -1506,11 +1539,12 @@ impl LiveEngine {
+         self.pramin_write32(inst + 0x08, userd_lo);
+         self.pramin_write32(inst + 0x0c, userd_hi);
+         self.pramin_write32(inst + 0x10, 0xface);
+-        // hwtest 14: match nouveau `gk104_chan_ramfc_write` (`gpfifogk104.c:312-338`) on the
+-        // six words chid 0's RAMFC disagreed on. `0x30` is the ACQUIRE word: nouveau's
+-        // `0xfffff902` has the timeout enable (bit 31, `pbdma_acquire_timeout_en_enable_f`)
+-        // set, ours came from `fifo::acquire_word`'s disabled case (`0x7ffff902`).
+-        self.pramin_write32(inst + 0x30, 0xffff_f902);
++        // hwtest 16 (stock GM107 mmiotrace): the stock driver writes RAMFC +0x30 =
++        // 0x7ffff902 — the ACQUIRE word's DISABLED case (`fifo::acquire_word`), NOT
++        // nouveau's `0xfffff902` (hwtest 14's guess, which the trace disproves). The
++        // stock RAMFC matches ours on every other word; the only remaining diff was
++        // +0x9c (now set below).
++        self.pramin_write32(inst + 0x30, 0x7fff_f902);
+         self.pramin_write32(inst + 0x48, gpfifo_va as u32);
+         self.pramin_write32(
+             inst + 0x4c,
+@@ -1519,8 +1553,10 @@ impl LiveEngine {
+         self.pramin_write32(inst + 0x84, 0x2040_0000);
+         self.pramin_write32(inst + 0x94, 0x3000_0001);
+         self.pramin_write32(inst + 0x9c, 0x0000_0100);
+-        self.pramin_write32(inst + 0xac, 0x0000_001f);
+-        self.pramin_write32(inst + 0xb8, 0xf800_0000);
++        // hwtest 16 (stock GM107 mmiotrace): the stock driver writes NOTHING at
++        // +0xac, +0xb8 or +0xfc. Those three were the PB-timeslice plumbing hwtest 14
++        // added from nouveau's PFIFO_FIXED_CTX path; the trace disproves it, so they
++        // stay 0 (the pramin_zero above already cleared them).
+         // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
+         // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
+         // hwtest 14: `0xe4 = 0x20` is our own privileged flag (`fifo::initialize_ramfc` writes
+@@ -1529,10 +1565,6 @@ impl LiveEngine {
+         self.pramin_write32(inst + 0xe8, hw_chid);
+         self.pramin_write32(inst + 0xf4, 0x1120);
+         self.pramin_write32(inst + 0xf8, 0x1000_3080);
+-        // hwtest 14: the PB timeslice. Nouveau writes `0x10000010`; ours left the enable bit
+-        // (28) clear, which is the leading candidate for PBDMA0 loading chid 0 and never
+-        // fetching (`GP_FETCH` 0, no fault).
+-        self.pramin_write32(inst + 0xfc, 0x1000_0010);
+         self.pramin_write32(inst + 0x218, 0);
+         self.pramin_write32(inst + 0x220, mb as u32);
+         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
+@@ -1620,14 +1652,24 @@ impl LiveEngine {
+             self.pramin_write32(new_pde3 + 4, rm_pde3_0_hi);
+         }
+         let aperture_bits: u32 = if vidmem { 0x0 } else { 0x2 };
+-        let pdb_lo = ((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits;
+-        let pdb_hi = (new_pde3 >> 32) as u32;
++        // Maxwell (GM107) MMU v1: the page directory is a VRAM GF100 PDB word (target
++        // 0, no VER2/64K bits). Volta GV100 keeps the `| 0xc00 | aperture` V2 root.
++        let (pdb_lo, pdb_hi) =
++            if self.arch_mode.is_maxwell() {
++                (((new_pde3 as u32) & 0xffff_f000), ((new_pde3 >> 32) as u32) & 0xff)
++            } else {
++                (((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits,
++                 (new_pde3 >> 32) as u32)
++            };
+         for &inst in channel_insts {
+             if inst != 0 {
+                 self.pramin_write32(inst + 0x200, pdb_lo);
+                 self.pramin_write32(inst + 0x204, pdb_hi);
+-                self.pramin_write32(inst + 0x2a0, pdb_lo);
+-                self.pramin_write32(inst + 0x2a4, pdb_hi);
++                // Subcontext PDBs are Volta-only; Maxwell writes nothing at +0x2a0.
++                if !self.arch_mode.is_maxwell() {
++                    self.pramin_write32(inst + 0x2a0, pdb_lo);
++                    self.pramin_write32(inst + 0x2a4, pdb_hi);
++                }
+             }
+         }
+         self.flush_bus();
+@@ -1779,28 +1821,31 @@ impl LiveEngine {
+         self.map_v2_range_in_pde0(pde0, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes)?;
+ 
+         // Instance block (`_nv040832rm` + `_nv019334rm` / `_nv027693rm`).
+-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+-        let pdb_hi = (pde3 >> 32) as u32;
++        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
+         self.pramin_write32(scratch_inst + 0x200, pdb_lo);
+         self.pramin_write32(scratch_inst + 0x204, pdb_hi);
+-        self.pramin_write32(scratch_inst + 0x208, 0xffff_ffff);
+-        self.pramin_write32(scratch_inst + 0x20c, 0x0001_ffff);
++        self.pramin_write32(scratch_inst + 0x208, limit_lo);
++        self.pramin_write32(scratch_inst + 0x20c, limit_hi);
+ 
+         let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
+         let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+         self.pramin_write32(scratch_inst + 0x210, wfi_lo);
+         self.pramin_write32(scratch_inst + 0x214, wfi_hi);
+ 
+-        self.pramin_write32(scratch_inst + 0x298, 0x3);
+-        self.pramin_write32(scratch_inst + 0x29c, 0);
+-        for sc in 0..64u64 {
+-            let off = 0x2a0 + sc * 16;
+-            if sc < 2 {
+-                self.pramin_write32(scratch_inst + off, pdb_lo);
+-                self.pramin_write32(scratch_inst + off + 4, pdb_hi);
+-            } else {
+-                self.pramin_write32(scratch_inst + off, 1);
+-                self.pramin_write32(scratch_inst + off + 4, 1);
++        // Subcontext PDBs are a Volta GV100 MMU v2 feature; Maxwell (GM107) MMU v1
++        // writes nothing at +0x298..+0x2a0.
++        if !self.arch_mode.is_maxwell() {
++            self.pramin_write32(scratch_inst + 0x298, 0x3);
++            self.pramin_write32(scratch_inst + 0x29c, 0);
++            for sc in 0..64u64 {
++                let off = 0x2a0 + sc * 16;
++                if sc < 2 {
++                    self.pramin_write32(scratch_inst + off, pdb_lo);
++                    self.pramin_write32(scratch_inst + off + 4, pdb_hi);
++                } else {
++                    self.pramin_write32(scratch_inst + off, 1);
++                    self.pramin_write32(scratch_inst + off + 4, 1);
++                }
+             }
+         }
+         self.pramin_write32(scratch_inst + 0xac, 0x3_0000);
+@@ -2168,27 +2213,28 @@ impl LiveEngine {
+ 
+         // Program GV100 privileged CE instance block (matching `uvm_bind_ce_channel`,
+         // with `Aperture::Video` (0) for USERD and VRAM PDB).
+-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+-        let pdb_hi = (pde3 >> 32) as u32;
++        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
+         self.pramin_write32(inst_vram + 0x200, pdb_lo);
+         self.pramin_write32(inst_vram + 0x204, pdb_hi);
+-        self.pramin_write32(inst_vram + 0x208, 0xffff_ffff);
+-        self.pramin_write32(inst_vram + 0x20c, 0x0001_ffff);
+-        self.pramin_write32(inst_vram + 0x298, 0x1);
+-        self.pramin_write32(inst_vram + 0x29c, 0x0);
+-        self.pramin_write32(inst_vram + 0x2a0, pdb_lo);
+-        self.pramin_write32(inst_vram + 0x2a4, pdb_hi);
+-        for sc in 1..64u64 {
+-            let off = 0x2a0 + sc * 16;
+-            self.pramin_write32(inst_vram + off, 1);
+-            self.pramin_write32(inst_vram + off + 4, 1);
++        self.pramin_write32(inst_vram + 0x208, limit_lo);
++        self.pramin_write32(inst_vram + 0x20c, limit_hi);
++        if !self.arch_mode.is_maxwell() {
++            self.pramin_write32(inst_vram + 0x298, 0x1);
++            self.pramin_write32(inst_vram + 0x29c, 0x0);
++            self.pramin_write32(inst_vram + 0x2a0, pdb_lo);
++            self.pramin_write32(inst_vram + 0x2a4, pdb_hi);
++            for sc in 1..64u64 {
++                let off = 0x2a0 + sc * 16;
++                self.pramin_write32(inst_vram + off, 1);
++                self.pramin_write32(inst_vram + off + 4, 1);
++            }
+         }
+         let userd_lo = userd_vram as u32; // Aperture::Video = 0
+         let userd_hi = ((userd_vram >> 32) as u32) & 0xff;
+         self.pramin_write32(inst_vram + 0x08, userd_lo);
+         self.pramin_write32(inst_vram + 0x0c, userd_hi);
+         self.pramin_write32(inst_vram + 0x10, 0xface);
+-        self.pramin_write32(inst_vram + 0x30, 0xffff_f902);
++        self.pramin_write32(inst_vram + 0x30, 0x7fff_f902);
+         self.pramin_write32(inst_vram + 0x48, SCRUB_GPFIFO_VA as u32);
+         self.pramin_write32(
+             inst_vram + 0x4c,
+@@ -2198,14 +2244,13 @@ impl LiveEngine {
+         self.pramin_write32(inst_vram + 0x84, 0x2040_0000);
+         self.pramin_write32(inst_vram + 0x94, 0x3000_0001);
+         self.pramin_write32(inst_vram + 0x9c, 0x0000_0100);
+-        self.pramin_write32(inst_vram + 0xac, 0x0000_001f);
+-        self.pramin_write32(inst_vram + 0xb8, 0xf800_0000);
++        // hwtest 16: stock writes nothing at +0xac/+0xb8/+0xfc (PB-timeslice plumbing
++        // from nouveau, disproved by the trace) — they stay 0.
+         // Privileged CE channel: HCE_CTRL_PRIV (0xe4 = 0x20) + PRIV bit 8 (0xf4 = 0x1120).
+         self.pramin_write32(inst_vram + 0xe4, 0x20);
+         self.pramin_write32(inst_vram + 0xe8, u32::from(SCRUB_CHID));
+         self.pramin_write32(inst_vram + 0xf4, 0x1120);
+         self.pramin_write32(inst_vram + 0xf8, 0x1000_3080);
+-        self.pramin_write32(inst_vram + 0xfc, 0x1000_0010);
+         self.pramin_write32(inst_vram + 0x218, 0);
+         self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
+         self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
+@@ -3137,12 +3182,11 @@ impl LiveEngine {
+         }
+         let inst = inst_opt.unwrap();
+         self.pramin_zero(inst, 0x1000);
+-        let pdb_lo = ((pde as u32) & !0xfff) | 0xc00;
+-        let pdb_hi = (pde >> 32) as u32;
++        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde);
+         self.pramin_write32(inst + 0x200, pdb_lo);
+         self.pramin_write32(inst + 0x204, pdb_hi);
+-        self.pramin_write32(inst + 0x208, 0xffff_ffff);
+-        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
++        self.pramin_write32(inst + 0x208, limit_lo);
++        self.pramin_write32(inst + 0x20c, limit_hi);
+         let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
+         let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+         self.pramin_write32(inst + 0x210, wfi_lo);
+diff --git a/src/nvidia/src/fifo.rs b/src/nvidia/src/fifo.rs
+index bcaf3de..ea5e00a 100644
+--- a/src/nvidia/src/fifo.rs
++++ b/src/nvidia/src/fifo.rs
+@@ -113,6 +113,9 @@ pub fn initialize_ramfc(
+         p.device_mask
+     };
+     put(memory, 0x94, 0x30000000 | (mask & 0xfff));
++    // hwtest 16 (stock GM107 mmiotrace): the stock driver writes RAMFC +0x9c =
++    // 0x100 on every channel; the old code left it 0.
++    put(memory, 0x9c, 0x100);
+     put(memory, 0x30, acquire_word(p));
+     let timeslice_status = service(services.register_timeslice())?;
+     //028021 logs/ignores an executed registration error, then still writes f8.
+diff --git a/src/nvidia/src/fifo_vectors.rs b/src/nvidia/src/fifo_vectors.rs
+index 645bb4c..f3ce478 100644
+--- a/src/nvidia/src/fifo_vectors.rs
++++ b/src/nvidia/src/fifo_vectors.rs
+@@ -1,518 +1,518 @@
+ // Whole original028300 selected RAMFC instructions, required OS/metadata leaves scripted.
+ const ORIGINAL_CHANNEL_CAPACITY:u32 = 2048;
+ const CASES: &[Case] = &[
+-Case { spec: [0, 0, 0], status: 0, digest: 4260286005622153831, events: &[0, 1, 2] },
+-Case { spec: [0, 0, 1], status: 0, digest: 4260286005622153831, events: &[0, 1, 2] },
+-Case { spec: [0, 0, 2], status: 49, digest: 5081885419800751253, events: &[0, 1] },
+-Case { spec: [0, 0, 3], status: 81, digest: 4260286005622153831, events: &[0, 1, 2] },
+-Case { spec: [0, 1, 0], status: 0, digest: 9169364498024824794, events: &[0, 1, 2] },
+-Case { spec: [0, 1, 1], status: 0, digest: 9169364498024824794, events: &[0, 1, 2] },
+-Case { spec: [0, 1, 2], status: 49, digest: 2620142573388942312, events: &[0, 1] },
+-Case { spec: [0, 1, 3], status: 81, digest: 9169364498024824794, events: &[0, 1, 2] },
+-Case { spec: [0, 1000, 0], status: 0, digest: 6268726265873938473, events: &[0, 1, 2] },
+-Case { spec: [0, 1000, 1], status: 0, digest: 6268726265873938473, events: &[0, 1, 2] },
+-Case { spec: [0, 1000, 2], status: 49, digest: 656802049456585339, events: &[0, 1] },
+-Case { spec: [0, 1000, 3], status: 81, digest: 6268726265873938473, events: &[0, 1, 2] },
+-Case { spec: [0, 4294967295, 0], status: 0, digest: 13055060585442829543, events: &[0, 1, 2] },
+-Case { spec: [0, 4294967295, 1], status: 0, digest: 13055060585442829543, events: &[0, 1, 2] },
+-Case { spec: [0, 4294967295, 2], status: 49, digest: 6148088893184406293, events: &[0, 1] },
+-Case { spec: [0, 4294967295, 3], status: 81, digest: 13055060585442829543, events: &[0, 1, 2] },
+-Case { spec: [1, 0, 0], status: 0, digest: 10232042268551530955, events: &[0, 1, 2] },
+-Case { spec: [1, 0, 1], status: 0, digest: 10232042268551530955, events: &[0, 1, 2] },
+-Case { spec: [1, 0, 2], status: 49, digest: 14892515585839224913, events: &[0, 1] },
+-Case { spec: [1, 0, 3], status: 81, digest: 10232042268551530955, events: &[0, 1, 2] },
+-Case { spec: [1, 1, 0], status: 0, digest: 2521233200351670644, events: &[0, 1, 2] },
+-Case { spec: [1, 1, 1], status: 0, digest: 2521233200351670644, events: &[0, 1, 2] },
+-Case { spec: [1, 1, 2], status: 49, digest: 7610960192870145998, events: &[0, 1] },
+-Case { spec: [1, 1, 3], status: 81, digest: 2521233200351670644, events: &[0, 1, 2] },
+-Case { spec: [1, 1000, 0], status: 0, digest: 17942248426718804147, events: &[0, 1, 2] },
+-Case { spec: [1, 1000, 1], status: 0, digest: 17942248426718804147, events: &[0, 1, 2] },
+-Case { spec: [1, 1000, 2], status: 49, digest: 8414030761605874137, events: &[0, 1] },
+-Case { spec: [1, 1000, 3], status: 81, digest: 17942248426718804147, events: &[0, 1, 2] },
+-Case { spec: [1, 4294967295, 0], status: 0, digest: 6221819550397273269, events: &[0, 1, 2] },
+-Case { spec: [1, 4294967295, 1], status: 0, digest: 6221819550397273269, events: &[0, 1, 2] },
+-Case { spec: [1, 4294967295, 2], status: 49, digest: 2070248130524918351, events: &[0, 1] },
+-Case { spec: [1, 4294967295, 3], status: 81, digest: 6221819550397273269, events: &[0, 1, 2] },
+-Case { spec: [2, 0, 0], status: 0, digest: 12240014774242086562, events: &[0, 1, 2] },
+-Case { spec: [2, 0, 1], status: 0, digest: 12240014774242086562, events: &[0, 1, 2] },
+-Case { spec: [2, 0, 2], status: 49, digest: 13498413409694522344, events: &[0, 1] },
+-Case { spec: [2, 0, 3], status: 81, digest: 12240014774242086562, events: &[0, 1, 2] },
+-Case { spec: [2, 1, 0], status: 0, digest: 14581254331817916671, events: &[0, 1, 2] },
+-Case { spec: [2, 1, 1], status: 0, digest: 14581254331817916671, events: &[0, 1, 2] },
+-Case { spec: [2, 1, 2], status: 49, digest: 16722140366342975797, events: &[0, 1] },
+-Case { spec: [2, 1, 3], status: 81, digest: 14581254331817916671, events: &[0, 1, 2] },
+-Case { spec: [2, 1000, 0], status: 0, digest: 1922124428214575668, events: &[0, 1, 2] },
+-Case { spec: [2, 1000, 1], status: 0, digest: 1922124428214575668, events: &[0, 1, 2] },
+-Case { spec: [2, 1000, 2], status: 49, digest: 1959419819854365822, events: &[0, 1] },
+-Case { spec: [2, 1000, 3], status: 81, digest: 1922124428214575668, events: &[0, 1, 2] },
+-Case { spec: [2, 4294967295, 0], status: 0, digest: 17537377959065960482, events: &[0, 1, 2] },
+-Case { spec: [2, 4294967295, 1], status: 0, digest: 17537377959065960482, events: &[0, 1, 2] },
+-Case { spec: [2, 4294967295, 2], status: 49, digest: 4039190417066595688, events: &[0, 1] },
+-Case { spec: [2, 4294967295, 3], status: 81, digest: 17537377959065960482, events: &[0, 1, 2] },
+-Case { spec: [3, 0, 0], status: 0, digest: 5669277779400090932, events: &[0, 1, 2] },
+-Case { spec: [3, 0, 1], status: 0, digest: 5669277779400090932, events: &[0, 1, 2] },
+-Case { spec: [3, 0, 2], status: 49, digest: 192370372106823194, events: &[0, 1] },
+-Case { spec: [3, 0, 3], status: 81, digest: 5669277779400090932, events: &[0, 1, 2] },
+-Case { spec: [3, 1, 0], status: 0, digest: 8047020736897240451, events: &[0, 1, 2] },
+-Case { spec: [3, 1, 1], status: 0, digest: 8047020736897240451, events: &[0, 1, 2] },
+-Case { spec: [3, 1, 2], status: 49, digest: 12087398773419599005, events: &[0, 1] },
+-Case { spec: [3, 1, 3], status: 81, digest: 8047020736897240451, events: &[0, 1, 2] },
+-Case { spec: [3, 1000, 0], status: 0, digest: 17409318636179941596, events: &[0, 1, 2] },
+-Case { spec: [3, 1000, 1], status: 0, digest: 17409318636179941596, events: &[0, 1, 2] },
+-Case { spec: [3, 1000, 2], status: 49, digest: 16072331930333436642, events: &[0, 1] },
+-Case { spec: [3, 1000, 3], status: 81, digest: 17409318636179941596, events: &[0, 1, 2] },
+-Case { spec: [3, 4294967295, 0], status: 0, digest: 1647375212027714822, events: &[0, 1, 2] },
+-Case { spec: [3, 4294967295, 1], status: 0, digest: 1647375212027714822, events: &[0, 1, 2] },
+-Case { spec: [3, 4294967295, 2], status: 49, digest: 10942426520529888368, events: &[0, 1] },
+-Case { spec: [3, 4294967295, 3], status: 81, digest: 1647375212027714822, events: &[0, 1, 2] },
+-Case { spec: [4, 0, 0], status: 0, digest: 2531465754945861254, events: &[0, 1, 2] },
+-Case { spec: [4, 0, 1], status: 0, digest: 2531465754945861254, events: &[0, 1, 2] },
+-Case { spec: [4, 0, 2], status: 49, digest: 1855321750881308940, events: &[0, 1] },
+-Case { spec: [4, 0, 3], status: 81, digest: 2531465754945861254, events: &[0, 1, 2] },
+-Case { spec: [4, 1, 0], status: 0, digest: 15291337790023885403, events: &[0, 1, 2] },
+-Case { spec: [4, 1, 1], status: 0, digest: 15291337790023885403, events: &[0, 1, 2] },
+-Case { spec: [4, 1, 2], status: 49, digest: 7920090010647301849, events: &[0, 1] },
+-Case { spec: [4, 1, 3], status: 81, digest: 15291337790023885403, events: &[0, 1, 2] },
+-Case { spec: [4, 1000, 0], status: 0, digest: 17076082853801001472, events: &[0, 1, 2] },
+-Case { spec: [4, 1000, 1], status: 0, digest: 17076082853801001472, events: &[0, 1, 2] },
+-Case { spec: [4, 1000, 2], status: 49, digest: 9788601027861658666, events: &[0, 1] },
+-Case { spec: [4, 1000, 3], status: 81, digest: 17076082853801001472, events: &[0, 1, 2] },
+-Case { spec: [4, 4294967295, 0], status: 0, digest: 4950215661816759302, events: &[0, 1, 2] },
+-Case { spec: [4, 4294967295, 1], status: 0, digest: 4950215661816759302, events: &[0, 1, 2] },
+-Case { spec: [4, 4294967295, 2], status: 49, digest: 2345824350613467788, events: &[0, 1] },
+-Case { spec: [4, 4294967295, 3], status: 81, digest: 4950215661816759302, events: &[0, 1, 2] },
+-Case { spec: [5, 0, 0], status: 0, digest: 12201762387875255616, events: &[0, 1, 2] },
+-Case { spec: [5, 0, 1], status: 0, digest: 12201762387875255616, events: &[0, 1, 2] },
+-Case { spec: [5, 0, 2], status: 49, digest: 10425975339267977222, events: &[0, 1] },
+-Case { spec: [5, 0, 3], status: 81, digest: 12201762387875255616, events: &[0, 1, 2] },
+-Case { spec: [5, 1, 0], status: 0, digest: 13441364041977876747, events: &[0, 1, 2] },
+-Case { spec: [5, 1, 1], status: 0, digest: 13441364041977876747, events: &[0, 1, 2] },
+-Case { spec: [5, 1, 2], status: 49, digest: 7799168800537908765, events: &[0, 1] },
+-Case { spec: [5, 1, 3], status: 81, digest: 13441364041977876747, events: &[0, 1, 2] },
+-Case { spec: [5, 1000, 0], status: 0, digest: 16076747685398172936, events: &[0, 1, 2] },
+-Case { spec: [5, 1000, 1], status: 0, digest: 16076747685398172936, events: &[0, 1, 2] },
+-Case { spec: [5, 1000, 2], status: 49, digest: 3222730763243110958, events: &[0, 1] },
+-Case { spec: [5, 1000, 3], status: 81, digest: 16076747685398172936, events: &[0, 1, 2] },
+-Case { spec: [5, 4294967295, 0], status: 0, digest: 16867502394317750978, events: &[0, 1, 2] },
+-Case { spec: [5, 4294967295, 1], status: 0, digest: 16867502394317750978, events: &[0, 1, 2] },
+-Case { spec: [5, 4294967295, 2], status: 49, digest: 11970311184766808044, events: &[0, 1] },
+-Case { spec: [5, 4294967295, 3], status: 81, digest: 16867502394317750978, events: &[0, 1, 2] },
+-Case { spec: [6, 0, 0], status: 0, digest: 3227595456829434839, events: &[0, 1, 2] },
+-Case { spec: [6, 0, 1], status: 0, digest: 3227595456829434839, events: &[0, 1, 2] },
+-Case { spec: [6, 0, 2], status: 49, digest: 532308340064990969, events: &[0, 1] },
+-Case { spec: [6, 0, 3], status: 81, digest: 3227595456829434839, events: &[0, 1, 2] },
+-Case { spec: [6, 1, 0], status: 0, digest: 11926882044717555482, events: &[0, 1, 2] },
+-Case { spec: [6, 1, 1], status: 0, digest: 11926882044717555482, events: &[0, 1, 2] },
+-Case { spec: [6, 1, 2], status: 49, digest: 16542359308809964172, events: &[0, 1] },
+-Case { spec: [6, 1, 3], status: 81, digest: 11926882044717555482, events: &[0, 1, 2] },
+-Case { spec: [6, 1000, 0], status: 0, digest: 14118819096122779349, events: &[0, 1, 2] },
+-Case { spec: [6, 1000, 1], status: 0, digest: 14118819096122779349, events: &[0, 1, 2] },
+-Case { spec: [6, 1000, 2], status: 49, digest: 18154891953407414499, events: &[0, 1] },
+-Case { spec: [6, 1000, 3], status: 81, digest: 14118819096122779349, events: &[0, 1, 2] },
+-Case { spec: [6, 4294967295, 0], status: 0, digest: 9357753855003491671, events: &[0, 1, 2] },
+-Case { spec: [6, 4294967295, 1], status: 0, digest: 9357753855003491671, events: &[0, 1, 2] },
+-Case { spec: [6, 4294967295, 2], status: 49, digest: 12092245562590291065, events: &[0, 1] },
+-Case { spec: [6, 4294967295, 3], status: 81, digest: 9357753855003491671, events: &[0, 1, 2] },
+-Case { spec: [7, 0, 0], status: 0, digest: 15260343397762480909, events: &[0, 1, 2] },
+-Case { spec: [7, 0, 1], status: 0, digest: 15260343397762480909, events: &[0, 1, 2] },
+-Case { spec: [7, 0, 2], status: 49, digest: 14537224668901295159, events: &[0, 1] },
+-Case { spec: [7, 0, 3], status: 81, digest: 15260343397762480909, events: &[0, 1, 2] },
+-Case { spec: [7, 1, 0], status: 0, digest: 7035960059219860206, events: &[0, 1, 2] },
+-Case { spec: [7, 1, 1], status: 0, digest: 7035960059219860206, events: &[0, 1, 2] },
+-Case { spec: [7, 1, 2], status: 49, digest: 10483596344000819636, events: &[0, 1] },
+-Case { spec: [7, 1, 3], status: 81, digest: 7035960059219860206, events: &[0, 1, 2] },
+-Case { spec: [7, 1000, 0], status: 0, digest: 18064975393153966405, events: &[0, 1, 2] },
+-Case { spec: [7, 1000, 1], status: 0, digest: 18064975393153966405, events: &[0, 1, 2] },
+-Case { spec: [7, 1000, 2], status: 49, digest: 6750329775603040047, events: &[0, 1] },
+-Case { spec: [7, 1000, 3], status: 81, digest: 18064975393153966405, events: &[0, 1, 2] },
+-Case { spec: [7, 4294967295, 0], status: 0, digest: 9422156219573040843, events: &[0, 1, 2] },
+-Case { spec: [7, 4294967295, 1], status: 0, digest: 9422156219573040843, events: &[0, 1, 2] },
+-Case { spec: [7, 4294967295, 2], status: 49, digest: 13957748473235843489, events: &[0, 1] },
+-Case { spec: [7, 4294967295, 3], status: 81, digest: 9422156219573040843, events: &[0, 1, 2] },
+-Case { spec: [8, 0, 0], status: 0, digest: 1311742649564193715, events: &[0, 1, 2] },
+-Case { spec: [8, 0, 1], status: 0, digest: 1311742649564193715, events: &[0, 1, 2] },
+-Case { spec: [8, 0, 2], status: 49, digest: 6277621266945183229, events: &[0, 1] },
+-Case { spec: [8, 0, 3], status: 81, digest: 1311742649564193715, events: &[0, 1, 2] },
+-Case { spec: [8, 1, 0], status: 0, digest: 18358955452134354046, events: &[0, 1, 2] },
+-Case { spec: [8, 1, 1], status: 0, digest: 18358955452134354046, events: &[0, 1, 2] },
+-Case { spec: [8, 1, 2], status: 49, digest: 5176141085209409256, events: &[0, 1] },
+-Case { spec: [8, 1, 3], status: 81, digest: 18358955452134354046, events: &[0, 1, 2] },
+-Case { spec: [8, 1000, 0], status: 0, digest: 5498006686955184737, events: &[0, 1, 2] },
+-Case { spec: [8, 1000, 1], status: 0, digest: 5498006686955184737, events: &[0, 1, 2] },
+-Case { spec: [8, 1000, 2], status: 49, digest: 12273030976306611991, events: &[0, 1] },
+-Case { spec: [8, 1000, 3], status: 81, digest: 5498006686955184737, events: &[0, 1, 2] },
+-Case { spec: [8, 4294967295, 0], status: 0, digest: 12187619701407477299, events: &[0, 1, 2] },
+-Case { spec: [8, 4294967295, 1], status: 0, digest: 12187619701407477299, events: &[0, 1, 2] },
+-Case { spec: [8, 4294967295, 2], status: 49, digest: 10585455109250022525, events: &[0, 1] },
+-Case { spec: [8, 4294967295, 3], status: 81, digest: 12187619701407477299, events: &[0, 1, 2] },
+-Case { spec: [9, 0, 0], status: 0, digest: 14802731160554981727, events: &[0, 1, 2] },
+-Case { spec: [9, 0, 1], status: 0, digest: 14802731160554981727, events: &[0, 1, 2] },
+-Case { spec: [9, 0, 2], status: 49, digest: 17993999329578927693, events: &[0, 1] },
+-Case { spec: [9, 0, 3], status: 81, digest: 14802731160554981727, events: &[0, 1, 2] },
+-Case { spec: [9, 1, 0], status: 0, digest: 12275060186652968308, events: &[0, 1, 2] },
+-Case { spec: [9, 1, 1], status: 0, digest: 12275060186652968308, events: &[0, 1, 2] },
+-Case { spec: [9, 1, 2], status: 49, digest: 2294654023993207350, events: &[0, 1] },
+-Case { spec: [9, 1, 3], status: 81, digest: 12275060186652968308, events: &[0, 1, 2] },
+-Case { spec: [9, 1000, 0], status: 0, digest: 17672088239193052231, events: &[0, 1, 2] },
+-Case { spec: [9, 1000, 1], status: 0, digest: 17672088239193052231, events: &[0, 1, 2] },
+-Case { spec: [9, 1000, 2], status: 49, digest: 15333511113702167605, events: &[0, 1] },
+-Case { spec: [9, 1000, 3], status: 81, digest: 17672088239193052231, events: &[0, 1, 2] },
+-Case { spec: [9, 4294967295, 0], status: 0, digest: 7352146051217384793, events: &[0, 1, 2] },
+-Case { spec: [9, 4294967295, 1], status: 0, digest: 7352146051217384793, events: &[0, 1, 2] },
+-Case { spec: [9, 4294967295, 2], status: 49, digest: 8965310246129184955, events: &[0, 1] },
+-Case { spec: [9, 4294967295, 3], status: 81, digest: 7352146051217384793, events: &[0, 1, 2] },
+-Case { spec: [10, 0, 0], status: 0, digest: 18231183683137695326, events: &[0, 1, 2] },
+-Case { spec: [10, 0, 1], status: 0, digest: 18231183683137695326, events: &[0, 1, 2] },
+-Case { spec: [10, 0, 2], status: 49, digest: 9901510974078438964, events: &[0, 1] },
+-Case { spec: [10, 0, 3], status: 81, digest: 18231183683137695326, events: &[0, 1, 2] },
+-Case { spec: [10, 1, 0], status: 0, digest: 8047361696535710987, events: &[0, 1, 2] },
+-Case { spec: [10, 1, 1], status: 0, digest: 8047361696535710987, events: &[0, 1, 2] },
+-Case { spec: [10, 1, 2], status: 49, digest: 5002400187212707897, events: &[0, 1] },
+-Case { spec: [10, 1, 3], status: 81, digest: 8047361696535710987, events: &[0, 1, 2] },
+-Case { spec: [10, 1000, 0], status: 0, digest: 16118306901807485176, events: &[0, 1, 2] },
+-Case { spec: [10, 1000, 1], status: 0, digest: 16118306901807485176, events: &[0, 1, 2] },
+-Case { spec: [10, 1000, 2], status: 49, digest: 591344751434546770, events: &[0, 1] },
+-Case { spec: [10, 1000, 3], status: 81, digest: 16118306901807485176, events: &[0, 1, 2] },
+-Case { spec: [10, 4294967295, 0], status: 0, digest: 16518748093822628574, events: &[0, 1, 2] },
+-Case { spec: [10, 4294967295, 1], status: 0, digest: 16518748093822628574, events: &[0, 1, 2] },
+-Case { spec: [10, 4294967295, 2], status: 49, digest: 13461204134067877556, events: &[0, 1] },
+-Case { spec: [10, 4294967295, 3], status: 81, digest: 16518748093822628574, events: &[0, 1, 2] },
+-Case { spec: [11, 0, 0], status: 0, digest: 16382690166318865936, events: &[0, 1, 2] },
+-Case { spec: [11, 0, 1], status: 0, digest: 16382690166318865936, events: &[0, 1, 2] },
+-Case { spec: [11, 0, 2], status: 49, digest: 12487041613863558806, events: &[0, 1] },
+-Case { spec: [11, 0, 3], status: 81, digest: 16382690166318865936, events: &[0, 1, 2] },
+-Case { spec: [11, 1, 0], status: 0, digest: 14329514335862477519, events: &[0, 1, 2] },
+-Case { spec: [11, 1, 1], status: 0, digest: 14329514335862477519, events: &[0, 1, 2] },
+-Case { spec: [11, 1, 2], status: 49, digest: 8758547446734563385, events: &[0, 1] },
+-Case { spec: [11, 1, 3], status: 81, digest: 14329514335862477519, events: &[0, 1, 2] },
+-Case { spec: [11, 1000, 0], status: 0, digest: 7765031244982809080, events: &[0, 1, 2] },
+-Case { spec: [11, 1000, 1], status: 0, digest: 7765031244982809080, events: &[0, 1, 2] },
+-Case { spec: [11, 1000, 2], status: 49, digest: 1090190640388538590, events: &[0, 1] },
+-Case { spec: [11, 1000, 3], status: 81, digest: 7765031244982809080, events: &[0, 1, 2] },
+-Case { spec: [11, 4294967295, 0], status: 0, digest: 7074458296660462234, events: &[0, 1, 2] },
+-Case { spec: [11, 4294967295, 1], status: 0, digest: 7074458296660462234, events: &[0, 1, 2] },
+-Case { spec: [11, 4294967295, 2], status: 49, digest: 10727854333533180852, events: &[0, 1] },
+-Case { spec: [11, 4294967295, 3], status: 81, digest: 7074458296660462234, events: &[0, 1, 2] },
+-Case { spec: [12, 0, 0], status: 0, digest: 18091667453310954114, events: &[0, 1, 2] },
+-Case { spec: [12, 0, 1], status: 0, digest: 18091667453310954114, events: &[0, 1, 2] },
+-Case { spec: [12, 0, 2], status: 49, digest: 11479023465503262304, events: &[0, 1] },
+-Case { spec: [12, 0, 3], status: 81, digest: 18091667453310954114, events: &[0, 1, 2] },
+-Case { spec: [12, 1, 0], status: 0, digest: 16034475507536060311, events: &[0, 1, 2] },
+-Case { spec: [12, 1, 1], status: 0, digest: 16034475507536060311, events: &[0, 1, 2] },
+-Case { spec: [12, 1, 2], status: 49, digest: 11437701903030092781, events: &[0, 1] },
+-Case { spec: [12, 1, 3], status: 81, digest: 16034475507536060311, events: &[0, 1, 2] },
+-Case { spec: [12, 1000, 0], status: 0, digest: 7332232172887531052, events: &[0, 1, 2] },
+-Case { spec: [12, 1000, 1], status: 0, digest: 7332232172887531052, events: &[0, 1, 2] },
+-Case { spec: [12, 1000, 2], status: 49, digest: 119495204191721806, events: &[0, 1] },
+-Case { spec: [12, 1000, 3], status: 81, digest: 7332232172887531052, events: &[0, 1, 2] },
+-Case { spec: [12, 4294967295, 0], status: 0, digest: 4343708092034791938, events: &[0, 1, 2] },
+-Case { spec: [12, 4294967295, 1], status: 0, digest: 4343708092034791938, events: &[0, 1, 2] },
+-Case { spec: [12, 4294967295, 2], status: 49, digest: 12377797249048159712, events: &[0, 1] },
+-Case { spec: [12, 4294967295, 3], status: 81, digest: 4343708092034791938, events: &[0, 1, 2] },
+-Case { spec: [13, 0, 0], status: 0, digest: 11386950680587017218, events: &[0, 1, 2] },
+-Case { spec: [13, 0, 1], status: 0, digest: 11386950680587017218, events: &[0, 1, 2] },
+-Case { spec: [13, 0, 2], status: 49, digest: 2136419799014566628, events: &[0, 1] },
+-Case { spec: [13, 0, 3], status: 81, digest: 11386950680587017218, events: &[0, 1, 2] },
+-Case { spec: [13, 1, 0], status: 0, digest: 15703540083985689937, events: &[0, 1, 2] },
+-Case { spec: [13, 1, 1], status: 0, digest: 15703540083985689937, events: &[0, 1, 2] },
+-Case { spec: [13, 1, 2], status: 49, digest: 9410682927791870063, events: &[0, 1] },
+-Case { spec: [13, 1, 3], status: 81, digest: 15703540083985689937, events: &[0, 1, 2] },
+-Case { spec: [13, 1000, 0], status: 0, digest: 13516181907143925434, events: &[0, 1, 2] },
+-Case { spec: [13, 1000, 1], status: 0, digest: 13516181907143925434, events: &[0, 1, 2] },
+-Case { spec: [13, 1000, 2], status: 49, digest: 17475381546836702364, events: &[0, 1] },
+-Case { spec: [13, 1000, 3], status: 81, digest: 13516181907143925434, events: &[0, 1, 2] },
+-Case { spec: [13, 4294967295, 0], status: 0, digest: 16650005557340753672, events: &[0, 1, 2] },
+-Case { spec: [13, 4294967295, 1], status: 0, digest: 16650005557340753672, events: &[0, 1, 2] },
+-Case { spec: [13, 4294967295, 2], status: 49, digest: 17721336618085088198, events: &[0, 1] },
+-Case { spec: [13, 4294967295, 3], status: 81, digest: 16650005557340753672, events: &[0, 1, 2] },
+-Case { spec: [14, 0, 0], status: 0, digest: 7442498489897591899, events: &[0, 1, 2] },
+-Case { spec: [14, 0, 1], status: 0, digest: 7442498489897591899, events: &[0, 1, 2] },
+-Case { spec: [14, 0, 2], status: 49, digest: 1465731753550489373, events: &[0, 1] },
+-Case { spec: [14, 0, 3], status: 81, digest: 7442498489897591899, events: &[0, 1, 2] },
+-Case { spec: [14, 1, 0], status: 0, digest: 10251433921603131214, events: &[0, 1, 2] },
+-Case { spec: [14, 1, 1], status: 0, digest: 10251433921603131214, events: &[0, 1, 2] },
+-Case { spec: [14, 1, 2], status: 49, digest: 4566536291465418576, events: &[0, 1] },
+-Case { spec: [14, 1, 3], status: 81, digest: 10251433921603131214, events: &[0, 1, 2] },
+-Case { spec: [14, 1000, 0], status: 0, digest: 12510177526571930289, events: &[0, 1, 2] },
+-Case { spec: [14, 1000, 1], status: 0, digest: 12510177526571930289, events: &[0, 1, 2] },
+-Case { spec: [14, 1000, 2], status: 49, digest: 234050486144415279, events: &[0, 1] },
+-Case { spec: [14, 1000, 3], status: 81, digest: 12510177526571930289, events: &[0, 1, 2] },
+-Case { spec: [14, 4294967295, 0], status: 0, digest: 6529015513201593051, events: &[0, 1, 2] },
+-Case { spec: [14, 4294967295, 1], status: 0, digest: 6529015513201593051, events: &[0, 1, 2] },
+-Case { spec: [14, 4294967295, 2], status: 49, digest: 5964335048254847901, events: &[0, 1] },
+-Case { spec: [14, 4294967295, 3], status: 81, digest: 6529015513201593051, events: &[0, 1, 2] },
+-Case { spec: [15, 0, 0], status: 0, digest: 3582082503459704817, events: &[0, 1, 2] },
+-Case { spec: [15, 0, 1], status: 0, digest: 3582082503459704817, events: &[0, 1, 2] },
+-Case { spec: [15, 0, 2], status: 49, digest: 5970817211171029315, events: &[0, 1] },
+-Case { spec: [15, 0, 3], status: 81, digest: 3582082503459704817, events: &[0, 1, 2] },
+-Case { spec: [15, 1, 0], status: 0, digest: 13652285971883346746, events: &[0, 1, 2] },
+-Case { spec: [15, 1, 1], status: 0, digest: 13652285971883346746, events: &[0, 1, 2] },
+-Case { spec: [15, 1, 2], status: 49, digest: 17820690139207352536, events: &[0, 1] },
+-Case { spec: [15, 1, 3], status: 81, digest: 13652285971883346746, events: &[0, 1, 2] },
+-Case { spec: [15, 1000, 0], status: 0, digest: 1990872561804422969, events: &[0, 1, 2] },
+-Case { spec: [15, 1000, 1], status: 0, digest: 1990872561804422969, events: &[0, 1, 2] },
+-Case { spec: [15, 1000, 2], status: 49, digest: 15369542875043655051, events: &[0, 1] },
+-Case { spec: [15, 1000, 3], status: 81, digest: 1990872561804422969, events: &[0, 1, 2] },
+-Case { spec: [15, 4294967295, 0], status: 0, digest: 7080208388846390607, events: &[0, 1, 2] },
+-Case { spec: [15, 4294967295, 1], status: 0, digest: 7080208388846390607, events: &[0, 1, 2] },
+-Case { spec: [15, 4294967295, 2], status: 49, digest: 1346361698975709229, events: &[0, 1] },
+-Case { spec: [15, 4294967295, 3], status: 81, digest: 7080208388846390607, events: &[0, 1, 2] },
+-Case { spec: [16, 0, 0], status: 0, digest: 17604199522902378350, events: &[0, 1, 2] },
+-Case { spec: [16, 0, 1], status: 0, digest: 17604199522902378350, events: &[0, 1, 2] },
+-Case { spec: [16, 0, 2], status: 49, digest: 16536983231890933648, events: &[0, 1] },
+-Case { spec: [16, 0, 3], status: 81, digest: 17604199522902378350, events: &[0, 1, 2] },
+-Case { spec: [16, 1, 0], status: 0, digest: 1719590329578598971, events: &[0, 1, 2] },
+-Case { spec: [16, 1, 1], status: 0, digest: 1719590329578598971, events: &[0, 1, 2] },
+-Case { spec: [16, 1, 2], status: 49, digest: 1688151900699147749, events: &[0, 1] },
+-Case { spec: [16, 1, 3], status: 81, digest: 1719590329578598971, events: &[0, 1, 2] },
+-Case { spec: [16, 1000, 0], status: 0, digest: 13070216605748762476, events: &[0, 1, 2] },
+-Case { spec: [16, 1000, 1], status: 0, digest: 13070216605748762476, events: &[0, 1, 2] },
+-Case { spec: [16, 1000, 2], status: 49, digest: 1534476769895455802, events: &[0, 1] },
+-Case { spec: [16, 1000, 3], status: 81, digest: 13070216605748762476, events: &[0, 1, 2] },
+-Case { spec: [16, 4294967295, 0], status: 0, digest: 14278527075164380398, events: &[0, 1, 2] },
+-Case { spec: [16, 4294967295, 1], status: 0, digest: 14278527075164380398, events: &[0, 1, 2] },
+-Case { spec: [16, 4294967295, 2], status: 49, digest: 5342129746883218704, events: &[0, 1] },
+-Case { spec: [16, 4294967295, 3], status: 81, digest: 14278527075164380398, events: &[0, 1, 2] },
+-Case { spec: [17, 0, 0], status: 0, digest: 5747395732413507080, events: &[0, 1, 2] },
+-Case { spec: [17, 0, 1], status: 0, digest: 5747395732413507080, events: &[0, 1, 2] },
+-Case { spec: [17, 0, 2], status: 49, digest: 3812970211414960362, events: &[0, 1] },
+-Case { spec: [17, 0, 3], status: 81, digest: 5747395732413507080, events: &[0, 1, 2] },
+-Case { spec: [17, 1, 0], status: 0, digest: 4704211296943498671, events: &[0, 1, 2] },
+-Case { spec: [17, 1, 1], status: 0, digest: 4704211296943498671, events: &[0, 1, 2] },
+-Case { spec: [17, 1, 2], status: 49, digest: 1018037896673268029, events: &[0, 1] },
+-Case { spec: [17, 1, 3], status: 81, digest: 4704211296943498671, events: &[0, 1, 2] },
+-Case { spec: [17, 1000, 0], status: 0, digest: 1336692549074704448, events: &[0, 1, 2] },
+-Case { spec: [17, 1000, 1], status: 0, digest: 1336692549074704448, events: &[0, 1, 2] },
+-Case { spec: [17, 1000, 2], status: 49, digest: 11052520275044980962, events: &[0, 1] },
+-Case { spec: [17, 1000, 3], status: 81, digest: 1336692549074704448, events: &[0, 1, 2] },
+-Case { spec: [17, 4294967295, 0], status: 0, digest: 9079808046590120798, events: &[0, 1, 2] },
+-Case { spec: [17, 4294967295, 1], status: 0, digest: 9079808046590120798, events: &[0, 1, 2] },
+-Case { spec: [17, 4294967295, 2], status: 49, digest: 8564766533135294396, events: &[0, 1] },
+-Case { spec: [17, 4294967295, 3], status: 81, digest: 9079808046590120798, events: &[0, 1, 2] },
+-Case { spec: [18, 0, 0], status: 0, digest: 11680232609969727026, events: &[0, 1, 2] },
+-Case { spec: [18, 0, 1], status: 0, digest: 11680232609969727026, events: &[0, 1, 2] },
+-Case { spec: [18, 0, 2], status: 49, digest: 11373711907932280848, events: &[0, 1] },
+-Case { spec: [18, 0, 3], status: 81, digest: 11680232609969727026, events: &[0, 1, 2] },
+-Case { spec: [18, 1, 0], status: 0, digest: 12935502601770855103, events: &[0, 1, 2] },
+-Case { spec: [18, 1, 1], status: 0, digest: 12935502601770855103, events: &[0, 1, 2] },
+-Case { spec: [18, 1, 2], status: 49, digest: 14884180781701531621, events: &[0, 1] },
+-Case { spec: [18, 1, 3], status: 81, digest: 12935502601770855103, events: &[0, 1, 2] },
+-Case { spec: [18, 1000, 0], status: 0, digest: 17894036735315151564, events: &[0, 1, 2] },
+-Case { spec: [18, 1000, 1], status: 0, digest: 17894036735315151564, events: &[0, 1, 2] },
+-Case { spec: [18, 1000, 2], status: 49, digest: 3185729051776742382, events: &[0, 1] },
+-Case { spec: [18, 1000, 3], status: 81, digest: 17894036735315151564, events: &[0, 1, 2] },
+-Case { spec: [18, 4294967295, 0], status: 0, digest: 5877127716717609394, events: &[0, 1, 2] },
+-Case { spec: [18, 4294967295, 1], status: 0, digest: 5877127716717609394, events: &[0, 1, 2] },
+-Case { spec: [18, 4294967295, 2], status: 49, digest: 5701203617669058960, events: &[0, 1] },
+-Case { spec: [18, 4294967295, 3], status: 81, digest: 5877127716717609394, events: &[0, 1, 2] },
+-Case { spec: [19, 0, 0], status: 0, digest: 6073335083567908741, events: &[0, 1, 2] },
+-Case { spec: [19, 0, 1], status: 0, digest: 6073335083567908741, events: &[0, 1, 2] },
+-Case { spec: [19, 0, 2], status: 49, digest: 3444198728254011899, events: &[0, 1] },
+-Case { spec: [19, 0, 3], status: 81, digest: 6073335083567908741, events: &[0, 1, 2] },
+-Case { spec: [19, 1, 0], status: 0, digest: 4723440461264779538, events: &[0, 1, 2] },
+-Case { spec: [19, 1, 1], status: 0, digest: 4723440461264779538, events: &[0, 1, 2] },
+-Case { spec: [19, 1, 2], status: 49, digest: 5918100711290557252, events: &[0, 1] },
+-Case { spec: [19, 1, 3], status: 81, digest: 4723440461264779538, events: &[0, 1, 2] },
+-Case { spec: [19, 1000, 0], status: 0, digest: 6522257945558546045, events: &[0, 1, 2] },
+-Case { spec: [19, 1000, 1], status: 0, digest: 6522257945558546045, events: &[0, 1, 2] },
+-Case { spec: [19, 1000, 2], status: 49, digest: 169699203664071315, events: &[0, 1] },
+-Case { spec: [19, 1000, 3], status: 81, digest: 6522257945558546045, events: &[0, 1, 2] },
+-Case { spec: [19, 4294967295, 0], status: 0, digest: 10564606695386956023, events: &[0, 1, 2] },
+-Case { spec: [19, 4294967295, 1], status: 0, digest: 10564606695386956023, events: &[0, 1, 2] },
+-Case { spec: [19, 4294967295, 2], status: 49, digest: 2958361589860665489, events: &[0, 1] },
+-Case { spec: [19, 4294967295, 3], status: 81, digest: 10564606695386956023, events: &[0, 1, 2] },
+-Case { spec: [20, 0, 0], status: 0, digest: 9530107585550294211, events: &[0, 1, 2] },
+-Case { spec: [20, 0, 1], status: 0, digest: 9530107585550294211, events: &[0, 1, 2] },
+-Case { spec: [20, 0, 2], status: 49, digest: 14539821751240335633, events: &[0, 1] },
+-Case { spec: [20, 0, 3], status: 81, digest: 9530107585550294211, events: &[0, 1, 2] },
+-Case { spec: [20, 1, 0], status: 0, digest: 1524747691792539214, events: &[0, 1, 2] },
+-Case { spec: [20, 1, 1], status: 0, digest: 1524747691792539214, events: &[0, 1, 2] },
+-Case { spec: [20, 1, 2], status: 49, digest: 13367317793820065924, events: &[0, 1] },
+-Case { spec: [20, 1, 3], status: 81, digest: 1524747691792539214, events: &[0, 1, 2] },
+-Case { spec: [20, 1000, 0], status: 0, digest: 16697914108017904317, events: &[0, 1, 2] },
+-Case { spec: [20, 1000, 1], status: 0, digest: 16697914108017904317, events: &[0, 1, 2] },
+-Case { spec: [20, 1000, 2], status: 49, digest: 16098658677058495087, events: &[0, 1] },
+-Case { spec: [20, 1000, 3], status: 81, digest: 16697914108017904317, events: &[0, 1, 2] },
+-Case { spec: [20, 4294967295, 0], status: 0, digest: 5064983645236639811, events: &[0, 1, 2] },
+-Case { spec: [20, 4294967295, 1], status: 0, digest: 5064983645236639811, events: &[0, 1, 2] },
+-Case { spec: [20, 4294967295, 2], status: 49, digest: 9800406901957149329, events: &[0, 1] },
+-Case { spec: [20, 4294967295, 3], status: 81, digest: 5064983645236639811, events: &[0, 1, 2] },
+-Case { spec: [21, 0, 0], status: 0, digest: 3864444238989467586, events: &[0, 1, 2] },
+-Case { spec: [21, 0, 1], status: 0, digest: 3864444238989467586, events: &[0, 1, 2] },
+-Case { spec: [21, 0, 2], status: 49, digest: 5168642544274969108, events: &[0, 1] },
+-Case { spec: [21, 0, 3], status: 81, digest: 3864444238989467586, events: &[0, 1, 2] },
+-Case { spec: [21, 1, 0], status: 0, digest: 10686937339892740325, events: &[0, 1, 2] },
+-Case { spec: [21, 1, 1], status: 0, digest: 10686937339892740325, events: &[0, 1, 2] },
+-Case { spec: [21, 1, 2], status: 49, digest: 13665860895825613043, events: &[0, 1] },
+-Case { spec: [21, 1, 3], status: 81, digest: 10686937339892740325, events: &[0, 1, 2] },
+-Case { spec: [21, 1000, 0], status: 0, digest: 13632745251415679306, events: &[0, 1, 2] },
+-Case { spec: [21, 1000, 1], status: 0, digest: 13632745251415679306, events: &[0, 1, 2] },
+-Case { spec: [21, 1000, 2], status: 49, digest: 15171123287129671836, events: &[0, 1] },
+-Case { spec: [21, 1000, 3], status: 81, digest: 13632745251415679306, events: &[0, 1, 2] },
+-Case { spec: [21, 4294967295, 0], status: 0, digest: 3339724155247963544, events: &[0, 1, 2] },
+-Case { spec: [21, 4294967295, 1], status: 0, digest: 3339724155247963544, events: &[0, 1, 2] },
+-Case { spec: [21, 4294967295, 2], status: 49, digest: 13280172456183196550, events: &[0, 1] },
+-Case { spec: [21, 4294967295, 3], status: 81, digest: 3339724155247963544, events: &[0, 1, 2] },
+-Case { spec: [22, 0, 0], status: 0, digest: 10310557313694124946, events: &[0, 1, 2] },
+-Case { spec: [22, 0, 1], status: 0, digest: 10310557313694124946, events: &[0, 1, 2] },
+-Case { spec: [22, 0, 2], status: 49, digest: 8350412452720421420, events: &[0, 1] },
+-Case { spec: [22, 0, 3], status: 81, digest: 10310557313694124946, events: &[0, 1, 2] },
+-Case { spec: [22, 1, 0], status: 0, digest: 16052979695891592319, events: &[0, 1, 2] },
+-Case { spec: [22, 1, 1], status: 0, digest: 16052979695891592319, events: &[0, 1, 2] },
+-Case { spec: [22, 1, 2], status: 49, digest: 10582665593538796401, events: &[0, 1] },
+-Case { spec: [22, 1, 3], status: 81, digest: 16052979695891592319, events: &[0, 1, 2] },
+-Case { spec: [22, 1000, 0], status: 0, digest: 6088427436356351920, events: &[0, 1, 2] },
+-Case { spec: [22, 1000, 1], status: 0, digest: 6088427436356351920, events: &[0, 1, 2] },
+-Case { spec: [22, 1000, 2], status: 49, digest: 12798113857823291846, events: &[0, 1] },
+-Case { spec: [22, 1000, 3], status: 81, digest: 6088427436356351920, events: &[0, 1, 2] },
+-Case { spec: [22, 4294967295, 0], status: 0, digest: 15458187501185945362, events: &[0, 1, 2] },
+-Case { spec: [22, 4294967295, 1], status: 0, digest: 15458187501185945362, events: &[0, 1, 2] },
+-Case { spec: [22, 4294967295, 2], status: 49, digest: 10120843273018992044, events: &[0, 1] },
+-Case { spec: [22, 4294967295, 3], status: 81, digest: 15458187501185945362, events: &[0, 1, 2] },
+-Case { spec: [23, 0, 0], status: 0, digest: 1208650938477596816, events: &[0, 1, 2] },
+-Case { spec: [23, 0, 1], status: 0, digest: 1208650938477596816, events: &[0, 1, 2] },
+-Case { spec: [23, 0, 2], status: 49, digest: 9595511400342001714, events: &[0, 1] },
+-Case { spec: [23, 0, 3], status: 81, digest: 1208650938477596816, events: &[0, 1, 2] },
+-Case { spec: [23, 1, 0], status: 0, digest: 15849947236840844299, events: &[0, 1, 2] },
+-Case { spec: [23, 1, 1], status: 0, digest: 15849947236840844299, events: &[0, 1, 2] },
+-Case { spec: [23, 1, 2], status: 49, digest: 16517493184394914841, events: &[0, 1] },
+-Case { spec: [23, 1, 3], status: 81, digest: 15849947236840844299, events: &[0, 1, 2] },
+-Case { spec: [23, 1000, 0], status: 0, digest: 18038190755070353080, events: &[0, 1, 2] },
+-Case { spec: [23, 1000, 1], status: 0, digest: 18038190755070353080, events: &[0, 1, 2] },
+-Case { spec: [23, 1000, 2], status: 49, digest: 254910950812573850, events: &[0, 1] },
+-Case { spec: [23, 1000, 3], status: 81, digest: 18038190755070353080, events: &[0, 1, 2] },
+-Case { spec: [23, 4294967295, 0], status: 0, digest: 15657027198394458318, events: &[0, 1, 2] },
+-Case { spec: [23, 4294967295, 1], status: 0, digest: 15657027198394458318, events: &[0, 1, 2] },
+-Case { spec: [23, 4294967295, 2], status: 49, digest: 9060551550853102476, events: &[0, 1] },
+-Case { spec: [23, 4294967295, 3], status: 81, digest: 15657027198394458318, events: &[0, 1, 2] },
+-Case { spec: [24, 0, 0], status: 0, digest: 10504317539941289559, events: &[0, 1, 2] },
+-Case { spec: [24, 0, 1], status: 0, digest: 10504317539941289559, events: &[0, 1, 2] },
+-Case { spec: [24, 0, 2], status: 49, digest: 16586424363394440897, events: &[0, 1] },
+-Case { spec: [24, 0, 3], status: 81, digest: 10504317539941289559, events: &[0, 1, 2] },
+-Case { spec: [24, 1, 0], status: 0, digest: 10169254311966721418, events: &[0, 1, 2] },
+-Case { spec: [24, 1, 1], status: 0, digest: 10169254311966721418, events: &[0, 1, 2] },
+-Case { spec: [24, 1, 2], status: 49, digest: 7020674179737873932, events: &[0, 1] },
+-Case { spec: [24, 1, 3], status: 81, digest: 10169254311966721418, events: &[0, 1, 2] },
+-Case { spec: [24, 1000, 0], status: 0, digest: 16677144980060906813, events: &[0, 1, 2] },
+-Case { spec: [24, 1000, 1], status: 0, digest: 16677144980060906813, events: &[0, 1, 2] },
+-Case { spec: [24, 1000, 2], status: 49, digest: 388307918242927395, events: &[0, 1] },
+-Case { spec: [24, 1000, 3], status: 81, digest: 16677144980060906813, events: &[0, 1, 2] },
+-Case { spec: [24, 4294967295, 0], status: 0, digest: 11920852257606116823, events: &[0, 1, 2] },
+-Case { spec: [24, 4294967295, 1], status: 0, digest: 11920852257606116823, events: &[0, 1, 2] },
+-Case { spec: [24, 4294967295, 2], status: 49, digest: 6362211368569735233, events: &[0, 1] },
+-Case { spec: [24, 4294967295, 3], status: 81, digest: 11920852257606116823, events: &[0, 1, 2] },
+-Case { spec: [25, 0, 0], status: 0, digest: 7027642296748853210, events: &[0, 1, 2] },
+-Case { spec: [25, 0, 1], status: 0, digest: 7027642296748853210, events: &[0, 1, 2] },
+-Case { spec: [25, 0, 2], status: 49, digest: 212162742533016800, events: &[0, 1] },
+-Case { spec: [25, 0, 3], status: 81, digest: 7027642296748853210, events: &[0, 1, 2] },
+-Case { spec: [25, 1, 0], status: 0, digest: 2138843531701703893, events: &[0, 1, 2] },
+-Case { spec: [25, 1, 1], status: 0, digest: 2138843531701703893, events: &[0, 1, 2] },
+-Case { spec: [25, 1, 2], status: 49, digest: 17911755625969456807, events: &[0, 1] },
+-Case { spec: [25, 1, 3], status: 81, digest: 2138843531701703893, events: &[0, 1, 2] },
+-Case { spec: [25, 1000, 0], status: 0, digest: 13054193611168899986, events: &[0, 1, 2] },
+-Case { spec: [25, 1000, 1], status: 0, digest: 13054193611168899986, events: &[0, 1, 2] },
+-Case { spec: [25, 1000, 2], status: 49, digest: 1052317327359449720, events: &[0, 1] },
+-Case { spec: [25, 1000, 3], status: 81, digest: 13054193611168899986, events: &[0, 1, 2] },
+-Case { spec: [25, 4294967295, 0], status: 0, digest: 8740222708147192100, events: &[0, 1, 2] },
+-Case { spec: [25, 4294967295, 1], status: 0, digest: 8740222708147192100, events: &[0, 1, 2] },
+-Case { spec: [25, 4294967295, 2], status: 49, digest: 11411849020359713262, events: &[0, 1] },
+-Case { spec: [25, 4294967295, 3], status: 81, digest: 8740222708147192100, events: &[0, 1, 2] },
+-Case { spec: [26, 0, 0], status: 0, digest: 6976635131302979075, events: &[0, 1, 2] },
+-Case { spec: [26, 0, 1], status: 0, digest: 6976635131302979075, events: &[0, 1, 2] },
+-Case { spec: [26, 0, 2], status: 49, digest: 11935052524811120929, events: &[0, 1] },
+-Case { spec: [26, 0, 3], status: 81, digest: 6976635131302979075, events: &[0, 1, 2] },
+-Case { spec: [26, 1, 0], status: 0, digest: 7219739830866215366, events: &[0, 1, 2] },
+-Case { spec: [26, 1, 1], status: 0, digest: 7219739830866215366, events: &[0, 1, 2] },
+-Case { spec: [26, 1, 2], status: 49, digest: 3432924520252056588, events: &[0, 1] },
+-Case { spec: [26, 1, 3], status: 81, digest: 7219739830866215366, events: &[0, 1, 2] },
+-Case { spec: [26, 1000, 0], status: 0, digest: 7735279978942459661, events: &[0, 1, 2] },
+-Case { spec: [26, 1000, 1], status: 0, digest: 7735279978942459661, events: &[0, 1, 2] },
+-Case { spec: [26, 1000, 2], status: 49, digest: 6936379849749994287, events: &[0, 1] },
+-Case { spec: [26, 1000, 3], status: 81, digest: 7735279978942459661, events: &[0, 1, 2] },
+-Case { spec: [26, 4294967295, 0], status: 0, digest: 13214078821664737923, events: &[0, 1, 2] },
+-Case { spec: [26, 4294967295, 1], status: 0, digest: 13214078821664737923, events: &[0, 1, 2] },
+-Case { spec: [26, 4294967295, 2], status: 49, digest: 12015475301067613601, events: &[0, 1] },
+-Case { spec: [26, 4294967295, 3], status: 81, digest: 13214078821664737923, events: &[0, 1, 2] },
+-Case { spec: [27, 0, 0], status: 0, digest: 11065372896436877188, events: &[0, 1, 2] },
+-Case { spec: [27, 0, 1], status: 0, digest: 11065372896436877188, events: &[0, 1, 2] },
+-Case { spec: [27, 0, 2], status: 49, digest: 16319222919933607298, events: &[0, 1] },
+-Case { spec: [27, 0, 3], status: 81, digest: 11065372896436877188, events: &[0, 1, 2] },
+-Case { spec: [27, 1, 0], status: 0, digest: 12495785350913509067, events: &[0, 1, 2] },
+-Case { spec: [27, 1, 1], status: 0, digest: 12495785350913509067, events: &[0, 1, 2] },
+-Case { spec: [27, 1, 2], status: 49, digest: 10806684514438668021, events: &[0, 1] },
+-Case { spec: [27, 1, 3], status: 81, digest: 12495785350913509067, events: &[0, 1, 2] },
+-Case { spec: [27, 1000, 0], status: 0, digest: 17166795433538927436, events: &[0, 1, 2] },
+-Case { spec: [27, 1000, 1], status: 0, digest: 17166795433538927436, events: &[0, 1, 2] },
+-Case { spec: [27, 1000, 2], status: 49, digest: 7073553031391118154, events: &[0, 1] },
+-Case { spec: [27, 1000, 3], status: 81, digest: 17166795433538927436, events: &[0, 1, 2] },
+-Case { spec: [27, 4294967295, 0], status: 0, digest: 16602748853898045294, events: &[0, 1, 2] },
+-Case { spec: [27, 4294967295, 1], status: 0, digest: 16602748853898045294, events: &[0, 1, 2] },
+-Case { spec: [27, 4294967295, 2], status: 49, digest: 5854507149336231648, events: &[0, 1] },
+-Case { spec: [27, 4294967295, 3], status: 81, digest: 16602748853898045294, events: &[0, 1, 2] },
+-Case { spec: [28, 0, 0], status: 0, digest: 12090365359076064207, events: &[0, 1, 2] },
+-Case { spec: [28, 0, 1], status: 0, digest: 12090365359076064207, events: &[0, 1, 2] },
+-Case { spec: [28, 0, 2], status: 49, digest: 964572731932513693, events: &[0, 1] },
+-Case { spec: [28, 0, 3], status: 81, digest: 12090365359076064207, events: &[0, 1, 2] },
+-Case { spec: [28, 1, 0], status: 0, digest: 1144366386731406938, events: &[0, 1, 2] },
+-Case { spec: [28, 1, 1], status: 0, digest: 1144366386731406938, events: &[0, 1, 2] },
+-Case { spec: [28, 1, 2], status: 49, digest: 16315226020084888, events: &[0, 1] },
+-Case { spec: [28, 1, 3], status: 81, digest: 1144366386731406938, events: &[0, 1, 2] },
+-Case { spec: [28, 1000, 0], status: 0, digest: 14899710157376652129, events: &[0, 1, 2] },
+-Case { spec: [28, 1000, 1], status: 0, digest: 14899710157376652129, events: &[0, 1, 2] },
+-Case { spec: [28, 1000, 2], status: 49, digest: 14923366500565854611, events: &[0, 1] },
+-Case { spec: [28, 1000, 3], status: 81, digest: 14899710157376652129, events: &[0, 1, 2] },
+-Case { spec: [28, 4294967295, 0], status: 0, digest: 880436982091753039, events: &[0, 1, 2] },
+-Case { spec: [28, 4294967295, 1], status: 0, digest: 880436982091753039, events: &[0, 1, 2] },
+-Case { spec: [28, 4294967295, 2], status: 49, digest: 16258223752378981917, events: &[0, 1] },
+-Case { spec: [28, 4294967295, 3], status: 81, digest: 880436982091753039, events: &[0, 1, 2] },
+-Case { spec: [29, 0, 0], status: 0, digest: 12117467306472241273, events: &[0, 1, 2] },
+-Case { spec: [29, 0, 1], status: 0, digest: 12117467306472241273, events: &[0, 1, 2] },
+-Case { spec: [29, 0, 2], status: 49, digest: 4005295854097141583, events: &[0, 1] },
+-Case { spec: [29, 0, 3], status: 81, digest: 12117467306472241273, events: &[0, 1, 2] },
+-Case { spec: [29, 1, 0], status: 0, digest: 8284851043268194954, events: &[0, 1, 2] },
+-Case { spec: [29, 1, 1], status: 0, digest: 8284851043268194954, events: &[0, 1, 2] },
+-Case { spec: [29, 1, 2], status: 49, digest: 16541371382710840308, events: &[0, 1] },
+-Case { spec: [29, 1, 3], status: 81, digest: 8284851043268194954, events: &[0, 1, 2] },
+-Case { spec: [29, 1000, 0], status: 0, digest: 14842496921579951713, events: &[0, 1, 2] },
+-Case { spec: [29, 1000, 1], status: 0, digest: 14842496921579951713, events: &[0, 1, 2] },
+-Case { spec: [29, 1000, 2], status: 49, digest: 6012918231375677111, events: &[0, 1] },
+-Case { spec: [29, 1000, 3], status: 81, digest: 14842496921579951713, events: &[0, 1, 2] },
+-Case { spec: [29, 4294967295, 0], status: 0, digest: 17300555690390594987, events: &[0, 1, 2] },
+-Case { spec: [29, 4294967295, 1], status: 0, digest: 17300555690390594987, events: &[0, 1, 2] },
+-Case { spec: [29, 4294967295, 2], status: 49, digest: 5243074177019723797, events: &[0, 1] },
+-Case { spec: [29, 4294967295, 3], status: 81, digest: 17300555690390594987, events: &[0, 1, 2] },
+-Case { spec: [30, 0, 0], status: 0, digest: 3350726666223477991, events: &[0, 1, 2] },
+-Case { spec: [30, 0, 1], status: 0, digest: 3350726666223477991, events: &[0, 1, 2] },
+-Case { spec: [30, 0, 2], status: 49, digest: 4988375167422287257, events: &[0, 1] },
+-Case { spec: [30, 0, 3], status: 81, digest: 3350726666223477991, events: &[0, 1, 2] },
+-Case { spec: [30, 1, 0], status: 0, digest: 15443826024066182786, events: &[0, 1, 2] },
+-Case { spec: [30, 1, 1], status: 0, digest: 15443826024066182786, events: &[0, 1, 2] },
+-Case { spec: [30, 1, 2], status: 49, digest: 9406504837375606540, events: &[0, 1] },
+-Case { spec: [30, 1, 3], status: 81, digest: 15443826024066182786, events: &[0, 1, 2] },
+-Case { spec: [30, 1000, 0], status: 0, digest: 1708248294096749525, events: &[0, 1, 2] },
+-Case { spec: [30, 1000, 1], status: 0, digest: 1708248294096749525, events: &[0, 1, 2] },
+-Case { spec: [30, 1000, 2], status: 49, digest: 3055496510279337491, events: &[0, 1] },
+-Case { spec: [30, 1000, 3], status: 81, digest: 1708248294096749525, events: &[0, 1, 2] },
+-Case { spec: [30, 4294967295, 0], status: 0, digest: 3630903295312595047, events: &[0, 1, 2] },
+-Case { spec: [30, 4294967295, 1], status: 0, digest: 3630903295312595047, events: &[0, 1, 2] },
+-Case { spec: [30, 4294967295, 2], status: 49, digest: 9853161883075996441, events: &[0, 1] },
+-Case { spec: [30, 4294967295, 3], status: 81, digest: 3630903295312595047, events: &[0, 1, 2] },
+-Case { spec: [31, 0, 0], status: 0, digest: 7453966639714228052, events: &[0, 1, 2] },
+-Case { spec: [31, 0, 1], status: 0, digest: 7453966639714228052, events: &[0, 1, 2] },
+-Case { spec: [31, 0, 2], status: 49, digest: 14880368917341943838, events: &[0, 1] },
+-Case { spec: [31, 0, 3], status: 81, digest: 7453966639714228052, events: &[0, 1, 2] },
+-Case { spec: [31, 1, 0], status: 0, digest: 14111422374216627911, events: &[0, 1, 2] },
+-Case { spec: [31, 1, 1], status: 0, digest: 14111422374216627911, events: &[0, 1, 2] },
+-Case { spec: [31, 1, 2], status: 49, digest: 17060684640504196213, events: &[0, 1] },
+-Case { spec: [31, 1, 3], status: 81, digest: 14111422374216627911, events: &[0, 1, 2] },
+-Case { spec: [31, 1000, 0], status: 0, digest: 7819249891648269532, events: &[0, 1, 2] },
+-Case { spec: [31, 1000, 1], status: 0, digest: 7819249891648269532, events: &[0, 1, 2] },
+-Case { spec: [31, 1000, 2], status: 49, digest: 1087038777543869414, events: &[0, 1] },
+-Case { spec: [31, 1000, 3], status: 81, digest: 7819249891648269532, events: &[0, 1, 2] },
+-Case { spec: [31, 4294967295, 0], status: 0, digest: 7786781499633638818, events: &[0, 1, 2] },
+-Case { spec: [31, 4294967295, 1], status: 0, digest: 7786781499633638818, events: &[0, 1, 2] },
+-Case { spec: [31, 4294967295, 2], status: 49, digest: 4953152067444914344, events: &[0, 1] },
+-Case { spec: [31, 4294967295, 3], status: 81, digest: 7786781499633638818, events: &[0, 1, 2] },
++Case { spec: [0, 0, 0], status: 0, digest: 12959677898406048204, events: &[0, 1, 2] },
++Case { spec: [0, 0, 1], status: 0, digest: 12959677898406048204, events: &[0, 1, 2] },
++Case { spec: [0, 0, 2], status: 49, digest: 6251555744478525790, events: &[0, 1] },
++Case { spec: [0, 0, 3], status: 81, digest: 12959677898406048204, events: &[0, 1, 2] },
++Case { spec: [0, 1, 0], status: 0, digest: 3174453593120206357, events: &[0, 1, 2] },
++Case { spec: [0, 1, 1], status: 0, digest: 3174453593120206357, events: &[0, 1, 2] },
++Case { spec: [0, 1, 2], status: 49, digest: 10081425285378629607, events: &[0, 1] },
++Case { spec: [0, 1, 3], status: 81, digest: 3174453593120206357, events: &[0, 1, 2] },
++Case { spec: [0, 1000, 0], status: 0, digest: 2288092578625523966, events: &[0, 1, 2] },
++Case { spec: [0, 1000, 1], status: 0, digest: 2288092578625523966, events: &[0, 1, 2] },
++Case { spec: [0, 1000, 2], status: 49, digest: 13122102110473758956, events: &[0, 1] },
++Case { spec: [0, 1000, 3], status: 81, digest: 2288092578625523966, events: &[0, 1, 2] },
++Case { spec: [0, 4294967295, 0], status: 0, digest: 15273060709837449292, events: &[0, 1, 2] },
++Case { spec: [0, 4294967295, 1], status: 0, digest: 15273060709837449292, events: &[0, 1, 2] },
++Case { spec: [0, 4294967295, 2], status: 49, digest: 15729030804662163934, events: &[0, 1] },
++Case { spec: [0, 4294967295, 3], status: 81, digest: 15273060709837449292, events: &[0, 1, 2] },
++Case { spec: [1, 0, 0], status: 0, digest: 2953777070986294988, events: &[0, 1, 2] },
++Case { spec: [1, 0, 1], status: 0, digest: 2953777070986294988, events: &[0, 1, 2] },
++Case { spec: [1, 0, 2], status: 49, digest: 16610625974927531014, events: &[0, 1] },
++Case { spec: [1, 0, 3], status: 81, digest: 2953777070986294988, events: &[0, 1, 2] },
++Case { spec: [1, 1, 0], status: 0, digest: 12033566366047178707, events: &[0, 1, 2] },
++Case { spec: [1, 1, 1], status: 0, digest: 12033566366047178707, events: &[0, 1, 2] },
++Case { spec: [1, 1, 2], status: 49, digest: 12384997689944740473, events: &[0, 1] },
++Case { spec: [1, 1, 3], status: 81, digest: 12033566366047178707, events: &[0, 1, 2] },
++Case { spec: [1, 1000, 0], status: 0, digest: 14570627654926002260, events: &[0, 1, 2] },
++Case { spec: [1, 1000, 1], status: 0, digest: 14570627654926002260, events: &[0, 1, 2] },
++Case { spec: [1, 1000, 2], status: 49, digest: 13433726246525076526, events: &[0, 1] },
++Case { spec: [1, 1000, 3], status: 81, digest: 14570627654926002260, events: &[0, 1, 2] },
++Case { spec: [1, 4294967295, 0], status: 0, digest: 4851763527689222230, events: &[0, 1, 2] },
++Case { spec: [1, 4294967295, 1], status: 0, digest: 4851763527689222230, events: &[0, 1, 2] },
++Case { spec: [1, 4294967295, 2], status: 49, digest: 63705124034790812, events: &[0, 1] },
++Case { spec: [1, 4294967295, 3], status: 81, digest: 4851763527689222230, events: &[0, 1, 2] },
++Case { spec: [2, 0, 0], status: 0, digest: 5982420006124028713, events: &[0, 1, 2] },
++Case { spec: [2, 0, 1], status: 0, digest: 5982420006124028713, events: &[0, 1, 2] },
++Case { spec: [2, 0, 2], status: 49, digest: 6198582931348748611, events: &[0, 1] },
++Case { spec: [2, 0, 3], status: 81, digest: 5982420006124028713, events: &[0, 1, 2] },
++Case { spec: [2, 1, 0], status: 0, digest: 15913567554484909496, events: &[0, 1, 2] },
++Case { spec: [2, 1, 1], status: 0, digest: 15913567554484909496, events: &[0, 1, 2] },
++Case { spec: [2, 1, 2], status: 49, digest: 9393983552936631026, events: &[0, 1] },
++Case { spec: [2, 1, 3], status: 81, digest: 15913567554484909496, events: &[0, 1, 2] },
++Case { spec: [2, 1000, 0], status: 0, digest: 16211891255543252027, events: &[0, 1, 2] },
++Case { spec: [2, 1000, 1], status: 0, digest: 16211891255543252027, events: &[0, 1, 2] },
++Case { spec: [2, 1000, 2], status: 49, digest: 112497847156511713, events: &[0, 1] },
++Case { spec: [2, 1000, 3], status: 81, digest: 16211891255543252027, events: &[0, 1, 2] },
++Case { spec: [2, 4294967295, 0], status: 0, digest: 2003678377830231209, events: &[0, 1, 2] },
++Case { spec: [2, 4294967295, 1], status: 0, digest: 2003678377830231209, events: &[0, 1, 2] },
++Case { spec: [2, 4294967295, 2], status: 49, digest: 10752959020102088899, events: &[0, 1] },
++Case { spec: [2, 4294967295, 3], status: 81, digest: 2003678377830231209, events: &[0, 1, 2] },
++Case { spec: [3, 0, 0], status: 0, digest: 12892162891490894895, events: &[0, 1, 2] },
++Case { spec: [3, 0, 1], status: 0, digest: 12892162891490894895, events: &[0, 1, 2] },
++Case { spec: [3, 0, 2], status: 49, digest: 5865673500716286089, events: &[0, 1] },
++Case { spec: [3, 0, 3], status: 81, digest: 12892162891490894895, events: &[0, 1, 2] },
++Case { spec: [3, 1, 0], status: 0, digest: 9497382146468345416, events: &[0, 1, 2] },
++Case { spec: [3, 1, 1], status: 0, digest: 9497382146468345416, events: &[0, 1, 2] },
++Case { spec: [3, 1, 2], status: 49, digest: 9911459814041557470, events: &[0, 1] },
++Case { spec: [3, 1, 3], status: 81, digest: 9497382146468345416, events: &[0, 1, 2] },
++Case { spec: [3, 1000, 0], status: 0, digest: 5077469685698962295, events: &[0, 1, 2] },
++Case { spec: [3, 1000, 1], status: 0, digest: 5077469685698962295, events: &[0, 1, 2] },
++Case { spec: [3, 1000, 2], status: 49, digest: 8869850814359275889, events: &[0, 1] },
++Case { spec: [3, 1000, 3], status: 81, digest: 5077469685698962295, events: &[0, 1, 2] },
++Case { spec: [3, 4294967295, 0], status: 0, digest: 9909689995970776217, events: &[0, 1, 2] },
++Case { spec: [3, 4294967295, 1], status: 0, digest: 9909689995970776217, events: &[0, 1, 2] },
++Case { spec: [3, 4294967295, 2], status: 49, digest: 16294297256060672127, events: &[0, 1] },
++Case { spec: [3, 4294967295, 3], status: 81, digest: 9909689995970776217, events: &[0, 1, 2] },
++Case { spec: [4, 0, 0], status: 0, digest: 11730942487839432505, events: &[0, 1, 2] },
++Case { spec: [4, 0, 1], status: 0, digest: 11730942487839432505, events: &[0, 1, 2] },
++Case { spec: [4, 0, 2], status: 49, digest: 13874567205287693755, events: &[0, 1] },
++Case { spec: [4, 0, 3], status: 81, digest: 11730942487839432505, events: &[0, 1, 2] },
++Case { spec: [4, 1, 0], status: 0, digest: 6930697837053470040, events: &[0, 1, 2] },
++Case { spec: [4, 1, 1], status: 0, digest: 6930697837053470040, events: &[0, 1, 2] },
++Case { spec: [4, 1, 2], status: 49, digest: 9541725918769909538, events: &[0, 1] },
++Case { spec: [4, 1, 3], status: 81, digest: 6930697837053470040, events: &[0, 1, 2] },
++Case { spec: [4, 1000, 0], status: 0, digest: 6245133820139606755, events: &[0, 1, 2] },
++Case { spec: [4, 1000, 1], status: 0, digest: 6245133820139606755, events: &[0, 1, 2] },
++Case { spec: [4, 1000, 2], status: 49, digest: 2263125453472108961, events: &[0, 1] },
++Case { spec: [4, 1000, 3], status: 81, digest: 6245133820139606755, events: &[0, 1, 2] },
++Case { spec: [4, 4294967295, 0], status: 0, digest: 11455715885553242809, events: &[0, 1, 2] },
++Case { spec: [4, 4294967295, 1], status: 0, digest: 11455715885553242809, events: &[0, 1, 2] },
++Case { spec: [4, 4294967295, 2], status: 49, digest: 5775717396610089787, events: &[0, 1] },
++Case { spec: [4, 4294967295, 3], status: 81, digest: 11455715885553242809, events: &[0, 1, 2] },
++Case { spec: [5, 0, 0], status: 0, digest: 6867153355780195767, events: &[0, 1, 2] },
++Case { spec: [5, 0, 1], status: 0, digest: 6867153355780195767, events: &[0, 1, 2] },
++Case { spec: [5, 0, 2], status: 49, digest: 11114958960601110553, events: &[0, 1] },
++Case { spec: [5, 0, 3], status: 81, digest: 6867153355780195767, events: &[0, 1, 2] },
++Case { spec: [5, 1, 0], status: 0, digest: 8331088335881796244, events: &[0, 1, 2] },
++Case { spec: [5, 1, 1], status: 0, digest: 8331088335881796244, events: &[0, 1, 2] },
++Case { spec: [5, 1, 2], status: 49, digest: 12840427133209742090, events: &[0, 1] },
++Case { spec: [5, 1, 3], status: 81, digest: 8331088335881796244, events: &[0, 1, 2] },
++Case { spec: [5, 1000, 0], status: 0, digest: 9266655804394750719, events: &[0, 1, 2] },
++Case { spec: [5, 1000, 1], status: 0, digest: 9266655804394750719, events: &[0, 1, 2] },
++Case { spec: [5, 1000, 2], status: 49, digest: 1111901184369146049, events: &[0, 1] },
++Case { spec: [5, 1000, 3], status: 81, digest: 9266655804394750719, events: &[0, 1, 2] },
++Case { spec: [5, 4294967295, 0], status: 0, digest: 941741062113704465, events: &[0, 1, 2] },
++Case { spec: [5, 4294967295, 1], status: 0, digest: 941741062113704465, events: &[0, 1, 2] },
++Case { spec: [5, 4294967295, 2], status: 49, digest: 11460526413522105807, events: &[0, 1] },
++Case { spec: [5, 4294967295, 3], status: 81, digest: 941741062113704465, events: &[0, 1, 2] },
++Case { spec: [6, 0, 0], status: 0, digest: 3763883661420860976, events: &[0, 1, 2] },
++Case { spec: [6, 0, 1], status: 0, digest: 3763883661420860976, events: &[0, 1, 2] },
++Case { spec: [6, 0, 2], status: 49, digest: 4432040977004208910, events: &[0, 1] },
++Case { spec: [6, 0, 3], status: 81, digest: 3763883661420860976, events: &[0, 1, 2] },
++Case { spec: [6, 1, 0], status: 0, digest: 4868770104089112785, events: &[0, 1, 2] },
++Case { spec: [6, 1, 1], status: 0, digest: 4868770104089112785, events: &[0, 1, 2] },
++Case { spec: [6, 1, 2], status: 49, digest: 15822930597867001487, events: &[0, 1] },
++Case { spec: [6, 1, 3], status: 81, digest: 4868770104089112785, events: &[0, 1, 2] },
++Case { spec: [6, 1000, 0], status: 0, digest: 6951212194894695534, events: &[0, 1, 2] },
++Case { spec: [6, 1000, 1], status: 0, digest: 6951212194894695534, events: &[0, 1, 2] },
++Case { spec: [6, 1000, 2], status: 49, digest: 14278894268143717136, events: &[0, 1] },
++Case { spec: [6, 1000, 3], status: 81, digest: 6951212194894695534, events: &[0, 1, 2] },
++Case { spec: [6, 4294967295, 0], status: 0, digest: 5432452899410078128, events: &[0, 1, 2] },
++Case { spec: [6, 4294967295, 1], status: 0, digest: 5432452899410078128, events: &[0, 1, 2] },
++Case { spec: [6, 4294967295, 2], status: 49, digest: 8784877934658928270, events: &[0, 1] },
++Case { spec: [6, 4294967295, 3], status: 81, digest: 5432452899410078128, events: &[0, 1, 2] },
++Case { spec: [7, 0, 0], status: 0, digest: 13948670838825148882, events: &[0, 1, 2] },
++Case { spec: [7, 0, 1], status: 0, digest: 13948670838825148882, events: &[0, 1, 2] },
++Case { spec: [7, 0, 2], status: 49, digest: 7424766189574359880, events: &[0, 1] },
++Case { spec: [7, 0, 3], status: 81, digest: 13948670838825148882, events: &[0, 1, 2] },
++Case { spec: [7, 1, 0], status: 0, digest: 12228218468438622137, events: &[0, 1, 2] },
++Case { spec: [7, 1, 1], status: 0, digest: 12228218468438622137, events: &[0, 1, 2] },
++Case { spec: [7, 1, 2], status: 49, digest: 8114070672667110627, events: &[0, 1] },
++Case { spec: [7, 1, 3], status: 81, digest: 12228218468438622137, events: &[0, 1, 2] },
++Case { spec: [7, 1000, 0], status: 0, digest: 2049011950436205002, events: &[0, 1, 2] },
++Case { spec: [7, 1000, 1], status: 0, digest: 2049011950436205002, events: &[0, 1, 2] },
++Case { spec: [7, 1000, 2], status: 49, digest: 11340146785439085856, events: &[0, 1] },
++Case { spec: [7, 1000, 3], status: 81, digest: 2049011950436205002, events: &[0, 1, 2] },
++Case { spec: [7, 4294967295, 0], status: 0, digest: 8704869474336324536, events: &[0, 1, 2] },
++Case { spec: [7, 4294967295, 1], status: 0, digest: 8704869474336324536, events: &[0, 1, 2] },
++Case { spec: [7, 4294967295, 2], status: 49, digest: 12750440175341107394, events: &[0, 1] },
++Case { spec: [7, 4294967295, 3], status: 81, digest: 8704869474336324536, events: &[0, 1, 2] },
++Case { spec: [8, 0, 0], status: 0, digest: 4458012246569650960, events: &[0, 1, 2] },
++Case { spec: [8, 0, 1], status: 0, digest: 4458012246569650960, events: &[0, 1, 2] },
++Case { spec: [8, 0, 2], status: 49, digest: 1963006509977759782, events: &[0, 1] },
++Case { spec: [8, 0, 3], status: 81, digest: 4458012246569650960, events: &[0, 1, 2] },
++Case { spec: [8, 1, 0], status: 0, digest: 16803517035878601017, events: &[0, 1, 2] },
++Case { spec: [8, 1, 1], status: 0, digest: 16803517035878601017, events: &[0, 1, 2] },
++Case { spec: [8, 1, 2], status: 49, digest: 18303693682650831279, events: &[0, 1] },
++Case { spec: [8, 1, 3], status: 81, digest: 16803517035878601017, events: &[0, 1, 2] },
++Case { spec: [8, 1000, 0], status: 0, digest: 863532102188324230, events: &[0, 1, 2] },
++Case { spec: [8, 1000, 1], status: 0, digest: 863532102188324230, events: &[0, 1, 2] },
++Case { spec: [8, 1000, 2], status: 49, digest: 1344091474448935920, events: &[0, 1] },
++Case { spec: [8, 1000, 3], status: 81, digest: 863532102188324230, events: &[0, 1, 2] },
++Case { spec: [8, 4294967295, 0], status: 0, digest: 12608819201324750736, events: &[0, 1, 2] },
++Case { spec: [8, 4294967295, 1], status: 0, digest: 12608819201324750736, events: &[0, 1, 2] },
++Case { spec: [8, 4294967295, 2], status: 49, digest: 8890138685632586918, events: &[0, 1] },
++Case { spec: [8, 4294967295, 3], status: 81, digest: 12608819201324750736, events: &[0, 1, 2] },
++Case { spec: [9, 0, 0], status: 0, digest: 8365320526575685984, events: &[0, 1, 2] },
++Case { spec: [9, 0, 1], status: 0, digest: 8365320526575685984, events: &[0, 1, 2] },
++Case { spec: [9, 0, 2], status: 49, digest: 9337317797274290146, events: &[0, 1] },
++Case { spec: [9, 0, 3], status: 81, digest: 8365320526575685984, events: &[0, 1, 2] },
++Case { spec: [9, 1, 0], status: 0, digest: 5245057460462481331, events: &[0, 1, 2] },
++Case { spec: [9, 1, 1], status: 0, digest: 5245057460462481331, events: &[0, 1, 2] },
++Case { spec: [9, 1, 2], status: 49, digest: 14359503562568552849, events: &[0, 1] },
++Case { spec: [9, 1, 3], status: 81, digest: 5245057460462481331, events: &[0, 1, 2] },
++Case { spec: [9, 1000, 0], status: 0, digest: 12774199400661319592, events: &[0, 1, 2] },
++Case { spec: [9, 1000, 1], status: 0, digest: 12774199400661319592, events: &[0, 1, 2] },
++Case { spec: [9, 1000, 2], status: 49, digest: 10857048966405357482, events: &[0, 1] },
++Case { spec: [9, 1000, 3], status: 81, digest: 12774199400661319592, events: &[0, 1, 2] },
++Case { spec: [9, 4294967295, 0], status: 0, digest: 11424515371167037730, events: &[0, 1, 2] },
++Case { spec: [9, 4294967295, 1], status: 0, digest: 11424515371167037730, events: &[0, 1, 2] },
++Case { spec: [9, 4294967295, 2], status: 49, digest: 1609224505511883168, events: &[0, 1] },
++Case { spec: [9, 4294967295, 3], status: 81, digest: 11424515371167037730, events: &[0, 1, 2] },
++Case { spec: [10, 0, 0], status: 0, digest: 16104204086423100021, events: &[0, 1, 2] },
++Case { spec: [10, 0, 1], status: 0, digest: 16104204086423100021, events: &[0, 1, 2] },
++Case { spec: [10, 0, 2], status: 49, digest: 17599013162059624903, events: &[0, 1] },
++Case { spec: [10, 0, 3], status: 81, digest: 16104204086423100021, events: &[0, 1, 2] },
++Case { spec: [10, 1, 0], status: 0, digest: 13951368836950999844, events: &[0, 1, 2] },
++Case { spec: [10, 1, 1], status: 0, digest: 13951368836950999844, events: &[0, 1, 2] },
++Case { spec: [10, 1, 2], status: 49, digest: 8213313905376466190, events: &[0, 1] },
++Case { spec: [10, 1, 3], status: 81, digest: 13951368836950999844, events: &[0, 1, 2] },
++Case { spec: [10, 1000, 0], status: 0, digest: 8731975013654443663, events: &[0, 1, 2] },
++Case { spec: [10, 1000, 1], status: 0, digest: 8731975013654443663, events: &[0, 1, 2] },
++Case { spec: [10, 1000, 2], status: 49, digest: 15205655828219280893, events: &[0, 1] },
++Case { spec: [10, 1000, 3], status: 81, digest: 8731975013654443663, events: &[0, 1, 2] },
++Case { spec: [10, 4294967295, 0], status: 0, digest: 17733909428665730805, events: &[0, 1, 2] },
++Case { spec: [10, 4294967295, 1], status: 0, digest: 17733909428665730805, events: &[0, 1, 2] },
++Case { spec: [10, 4294967295, 2], status: 49, digest: 1258691583379497031, events: &[0, 1] },
++Case { spec: [10, 4294967295, 3], status: 81, digest: 17733909428665730805, events: &[0, 1, 2] },
++Case { spec: [11, 0, 0], status: 0, digest: 16182049242260164627, events: &[0, 1, 2] },
++Case { spec: [11, 0, 1], status: 0, digest: 16182049242260164627, events: &[0, 1, 2] },
++Case { spec: [11, 0, 2], status: 49, digest: 16441747978441198573, events: &[0, 1] },
++Case { spec: [11, 0, 3], status: 81, digest: 16182049242260164627, events: &[0, 1, 2] },
++Case { spec: [11, 1, 0], status: 0, digest: 13441070559173089036, events: &[0, 1, 2] },
++Case { spec: [11, 1, 1], status: 0, digest: 13441070559173089036, events: &[0, 1, 2] },
++Case { spec: [11, 1, 2], status: 49, digest: 11044657254381874834, events: &[0, 1] },
++Case { spec: [11, 1, 3], status: 81, digest: 13441070559173089036, events: &[0, 1, 2] },
++Case { spec: [11, 1000, 0], status: 0, digest: 16607835161753480859, events: &[0, 1, 2] },
++Case { spec: [11, 1000, 1], status: 0, digest: 16607835161753480859, events: &[0, 1, 2] },
++Case { spec: [11, 1000, 2], status: 49, digest: 4603222261120217045, events: &[0, 1] },
++Case { spec: [11, 1000, 3], status: 81, digest: 16607835161753480859, events: &[0, 1, 2] },
++Case { spec: [11, 4294967295, 0], status: 0, digest: 3693424654279006045, events: &[0, 1, 2] },
++Case { spec: [11, 4294967295, 1], status: 0, digest: 3693424654279006045, events: &[0, 1, 2] },
++Case { spec: [11, 4294967295, 2], status: 49, digest: 17071135376959885699, events: &[0, 1] },
++Case { spec: [11, 4294967295, 3], status: 81, digest: 3693424654279006045, events: &[0, 1, 2] },
++Case { spec: [12, 0, 0], status: 0, digest: 7738801761499598893, events: &[0, 1, 2] },
++Case { spec: [12, 0, 1], status: 0, digest: 7738801761499598893, events: &[0, 1, 2] },
++Case { spec: [12, 0, 2], status: 49, digest: 10157716636933628887, events: &[0, 1] },
++Case { spec: [12, 0, 3], status: 81, digest: 7738801761499598893, events: &[0, 1, 2] },
++Case { spec: [12, 1, 0], status: 0, digest: 13303896241405466628, events: &[0, 1, 2] },
++Case { spec: [12, 1, 1], status: 0, digest: 13303896241405466628, events: &[0, 1, 2] },
++Case { spec: [12, 1, 2], status: 49, digest: 1309433650999957190, events: &[0, 1] },
++Case { spec: [12, 1, 3], status: 81, digest: 13303896241405466628, events: &[0, 1, 2] },
++Case { spec: [12, 1000, 0], status: 0, digest: 15329406123474575999, events: &[0, 1, 2] },
++Case { spec: [12, 1000, 1], status: 0, digest: 15329406123474575999, events: &[0, 1, 2] },
++Case { spec: [12, 1000, 2], status: 49, digest: 14817956978997575605, events: &[0, 1] },
++Case { spec: [12, 1000, 3], status: 81, digest: 15329406123474575999, events: &[0, 1, 2] },
++Case { spec: [12, 4294967295, 0], status: 0, digest: 14952549872300702637, events: &[0, 1, 2] },
++Case { spec: [12, 4294967295, 1], status: 0, digest: 14952549872300702637, events: &[0, 1, 2] },
++Case { spec: [12, 4294967295, 2], status: 49, digest: 18393754497583339863, events: &[0, 1] },
++Case { spec: [12, 4294967295, 3], status: 81, digest: 14952549872300702637, events: &[0, 1, 2] },
++Case { spec: [13, 0, 0], status: 0, digest: 15289113639706085209, events: &[0, 1, 2] },
++Case { spec: [13, 0, 1], status: 0, digest: 15289113639706085209, events: &[0, 1, 2] },
++Case { spec: [13, 0, 2], status: 49, digest: 16889132200492334167, events: &[0, 1] },
++Case { spec: [13, 0, 3], status: 81, digest: 15289113639706085209, events: &[0, 1, 2] },
++Case { spec: [13, 1, 0], status: 0, digest: 8795179208033424154, events: &[0, 1, 2] },
++Case { spec: [13, 1, 1], status: 0, digest: 8795179208033424154, events: &[0, 1, 2] },
++Case { spec: [13, 1, 2], status: 49, digest: 12662657409430253692, events: &[0, 1] },
++Case { spec: [13, 1, 3], status: 81, digest: 8795179208033424154, events: &[0, 1, 2] },
++Case { spec: [13, 1000, 0], status: 0, digest: 10894196392428703985, events: &[0, 1, 2] },
++Case { spec: [13, 1000, 1], status: 0, digest: 10894196392428703985, events: &[0, 1, 2] },
++Case { spec: [13, 1000, 2], status: 49, digest: 14455032186166738447, events: &[0, 1] },
++Case { spec: [13, 1000, 3], status: 81, digest: 10894196392428703985, events: &[0, 1, 2] },
++Case { spec: [13, 4294967295, 0], status: 0, digest: 5702424139438447847, events: &[0, 1, 2] },
++Case { spec: [13, 4294967295, 1], status: 0, digest: 5702424139438447847, events: &[0, 1, 2] },
++Case { spec: [13, 4294967295, 2], status: 49, digest: 1903535292554998441, events: &[0, 1] },
++Case { spec: [13, 4294967295, 3], status: 81, digest: 5702424139438447847, events: &[0, 1, 2] },
++Case { spec: [14, 0, 0], status: 0, digest: 11259306498200348396, events: &[0, 1, 2] },
++Case { spec: [14, 0, 1], status: 0, digest: 11259306498200348396, events: &[0, 1, 2] },
++Case { spec: [14, 0, 2], status: 49, digest: 12576834934032599530, events: &[0, 1] },
++Case { spec: [14, 0, 3], status: 81, digest: 11259306498200348396, events: &[0, 1, 2] },
++Case { spec: [14, 1, 0], status: 0, digest: 16654356185329551445, events: &[0, 1, 2] },
++Case { spec: [14, 1, 1], status: 0, digest: 16654356185329551445, events: &[0, 1, 2] },
++Case { spec: [14, 1, 2], status: 49, digest: 318907926932835187, events: &[0, 1] },
++Case { spec: [14, 1, 3], status: 81, digest: 16654356185329551445, events: &[0, 1, 2] },
++Case { spec: [14, 1000, 0], status: 0, digest: 13665468496110871466, events: &[0, 1, 2] },
++Case { spec: [14, 1000, 1], status: 0, digest: 13665468496110871466, events: &[0, 1, 2] },
++Case { spec: [14, 1000, 2], status: 49, digest: 5841231234792608684, events: &[0, 1] },
++Case { spec: [14, 1000, 3], status: 81, digest: 13665468496110871466, events: &[0, 1, 2] },
++Case { spec: [14, 4294967295, 0], status: 0, digest: 11609514289520384364, events: &[0, 1, 2] },
++Case { spec: [14, 4294967295, 1], status: 0, digest: 11609514289520384364, events: &[0, 1, 2] },
++Case { spec: [14, 4294967295, 2], status: 49, digest: 11208759840845997162, events: &[0, 1] },
++Case { spec: [14, 4294967295, 3], status: 81, digest: 11609514289520384364, events: &[0, 1, 2] },
++Case { spec: [15, 0, 0], status: 0, digest: 3710322039014273750, events: &[0, 1, 2] },
++Case { spec: [15, 0, 1], status: 0, digest: 3710322039014273750, events: &[0, 1, 2] },
++Case { spec: [15, 0, 2], status: 49, digest: 17557549549633279348, events: &[0, 1] },
++Case { spec: [15, 0, 3], status: 81, digest: 3710322039014273750, events: &[0, 1, 2] },
++Case { spec: [15, 1, 0], status: 0, digest: 13605289346408628517, events: &[0, 1, 2] },
++Case { spec: [15, 1, 1], status: 0, digest: 13605289346408628517, events: &[0, 1, 2] },
++Case { spec: [15, 1, 2], status: 49, digest: 11819109510595434855, events: &[0, 1] },
++Case { spec: [15, 1, 3], status: 81, digest: 13605289346408628517, events: &[0, 1, 2] },
++Case { spec: [15, 1000, 0], status: 0, digest: 13898231997531989982, events: &[0, 1, 2] },
++Case { spec: [15, 1000, 1], status: 0, digest: 13898231997531989982, events: &[0, 1, 2] },
++Case { spec: [15, 1000, 2], status: 49, digest: 5722382262753504668, events: &[0, 1] },
++Case { spec: [15, 1000, 3], status: 81, digest: 13898231997531989982, events: &[0, 1, 2] },
++Case { spec: [15, 4294967295, 0], status: 0, digest: 465435489283367220, events: &[0, 1, 2] },
++Case { spec: [15, 4294967295, 1], status: 0, digest: 465435489283367220, events: &[0, 1, 2] },
++Case { spec: [15, 4294967295, 2], status: 49, digest: 16479695813723308438, events: &[0, 1] },
++Case { spec: [15, 4294967295, 3], status: 81, digest: 465435489283367220, events: &[0, 1, 2] },
++Case { spec: [16, 0, 0], status: 0, digest: 166410085320413693, events: &[0, 1, 2] },
++Case { spec: [16, 0, 1], status: 0, digest: 166410085320413693, events: &[0, 1, 2] },
++Case { spec: [16, 0, 2], status: 49, digest: 1840189400998845139, events: &[0, 1] },
++Case { spec: [16, 0, 3], status: 81, digest: 166410085320413693, events: &[0, 1, 2] },
++Case { spec: [16, 1, 0], status: 0, digest: 6210320467728208436, events: &[0, 1, 2] },
++Case { spec: [16, 1, 1], status: 0, digest: 6210320467728208436, events: &[0, 1, 2] },
++Case { spec: [16, 1, 2], status: 49, digest: 8265336296645700930, events: &[0, 1] },
++Case { spec: [16, 1, 3], status: 81, digest: 6210320467728208436, events: &[0, 1, 2] },
++Case { spec: [16, 1000, 0], status: 0, digest: 14658671886197293651, events: &[0, 1, 2] },
++Case { spec: [16, 1000, 1], status: 0, digest: 14658671886197293651, events: &[0, 1, 2] },
++Case { spec: [16, 1000, 2], status: 49, digest: 4685300245934044541, events: &[0, 1] },
++Case { spec: [16, 1000, 3], status: 81, digest: 14658671886197293651, events: &[0, 1, 2] },
++Case { spec: [16, 4294967295, 0], status: 0, digest: 8438535210732559229, events: &[0, 1, 2] },
++Case { spec: [16, 4294967295, 1], status: 0, digest: 8438535210732559229, events: &[0, 1, 2] },
++Case { spec: [16, 4294967295, 2], status: 49, digest: 18411906850995808339, events: &[0, 1] },
++Case { spec: [16, 4294967295, 3], status: 81, digest: 8438535210732559229, events: &[0, 1, 2] },
++Case { spec: [17, 0, 0], status: 0, digest: 11666210237777580723, events: &[0, 1, 2] },
++Case { spec: [17, 0, 1], status: 0, digest: 11666210237777580723, events: &[0, 1, 2] },
++Case { spec: [17, 0, 2], status: 49, digest: 5318452984085289537, events: &[0, 1] },
++Case { spec: [17, 0, 3], status: 81, digest: 11666210237777580723, events: &[0, 1, 2] },
++Case { spec: [17, 1, 0], status: 0, digest: 580818833554153700, events: &[0, 1, 2] },
++Case { spec: [17, 1, 1], status: 0, digest: 580818833554153700, events: &[0, 1, 2] },
++Case { spec: [17, 1, 2], status: 49, digest: 323418339818297798, events: &[0, 1] },
++Case { spec: [17, 1, 3], status: 81, digest: 580818833554153700, events: &[0, 1, 2] },
++Case { spec: [17, 1000, 0], status: 0, digest: 11301044251436218795, events: &[0, 1, 2] },
++Case { spec: [17, 1000, 1], status: 0, digest: 11301044251436218795, events: &[0, 1, 2] },
++Case { spec: [17, 1000, 2], status: 49, digest: 16246909169372305209, events: &[0, 1] },
++Case { spec: [17, 1000, 3], status: 81, digest: 11301044251436218795, events: &[0, 1, 2] },
++Case { spec: [17, 4294967295, 0], status: 0, digest: 16108665162375459721, events: &[0, 1, 2] },
++Case { spec: [17, 4294967295, 1], status: 0, digest: 16108665162375459721, events: &[0, 1, 2] },
++Case { spec: [17, 4294967295, 2], status: 49, digest: 17919628132892830715, events: &[0, 1] },
++Case { spec: [17, 4294967295, 3], status: 81, digest: 16108665162375459721, events: &[0, 1, 2] },
++Case { spec: [18, 0, 0], status: 0, digest: 10069742609097896537, events: &[0, 1, 2] },
++Case { spec: [18, 0, 1], status: 0, digest: 10069742609097896537, events: &[0, 1, 2] },
++Case { spec: [18, 0, 2], status: 49, digest: 16857246347153325491, events: &[0, 1] },
++Case { spec: [18, 0, 3], status: 81, digest: 10069742609097896537, events: &[0, 1, 2] },
++Case { spec: [18, 1, 0], status: 0, digest: 13646777172529504992, events: &[0, 1, 2] },
++Case { spec: [18, 1, 1], status: 0, digest: 13646777172529504992, events: &[0, 1, 2] },
++Case { spec: [18, 1, 2], status: 49, digest: 11000007352305722114, events: &[0, 1] },
++Case { spec: [18, 1, 3], status: 81, digest: 13646777172529504992, events: &[0, 1, 2] },
++Case { spec: [18, 1000, 0], status: 0, digest: 16002201563864798443, events: &[0, 1, 2] },
++Case { spec: [18, 1000, 1], status: 0, digest: 16002201563864798443, events: &[0, 1, 2] },
++Case { spec: [18, 1000, 2], status: 49, digest: 16256085886632800785, events: &[0, 1] },
++Case { spec: [18, 1000, 3], status: 81, digest: 16002201563864798443, events: &[0, 1, 2] },
++Case { spec: [18, 4294967295, 0], status: 0, digest: 12041577264536798681, events: &[0, 1, 2] },
++Case { spec: [18, 4294967295, 1], status: 0, digest: 12041577264536798681, events: &[0, 1, 2] },
++Case { spec: [18, 4294967295, 2], status: 49, digest: 14785699279584580915, events: &[0, 1] },
++Case { spec: [18, 4294967295, 3], status: 81, digest: 12041577264536798681, events: &[0, 1, 2] },
++Case { spec: [19, 0, 0], status: 0, digest: 1769035754108718638, events: &[0, 1, 2] },
++Case { spec: [19, 0, 1], status: 0, digest: 1769035754108718638, events: &[0, 1, 2] },
++Case { spec: [19, 0, 2], status: 49, digest: 2659768789514416000, events: &[0, 1] },
++Case { spec: [19, 0, 3], status: 81, digest: 1769035754108718638, events: &[0, 1, 2] },
++Case { spec: [19, 1, 0], status: 0, digest: 3210327428474269097, events: &[0, 1, 2] },
++Case { spec: [19, 1, 1], status: 0, digest: 3210327428474269097, events: &[0, 1, 2] },
++Case { spec: [19, 1, 2], status: 49, digest: 11370409753344121167, events: &[0, 1] },
++Case { spec: [19, 1, 3], status: 81, digest: 3210327428474269097, events: &[0, 1, 2] },
++Case { spec: [19, 1000, 0], status: 0, digest: 13342076585991748262, events: &[0, 1, 2] },
++Case { spec: [19, 1000, 1], status: 0, digest: 13342076585991748262, events: &[0, 1, 2] },
++Case { spec: [19, 1000, 2], status: 49, digest: 2255633087847878008, events: &[0, 1] },
++Case { spec: [19, 1000, 3], status: 81, digest: 13342076585991748262, events: &[0, 1, 2] },
++Case { spec: [19, 4294967295, 0], status: 0, digest: 8840711928221354272, events: &[0, 1, 2] },
++Case { spec: [19, 4294967295, 1], status: 0, digest: 8840711928221354272, events: &[0, 1, 2] },
++Case { spec: [19, 4294967295, 2], status: 49, digest: 6031249041058407118, events: &[0, 1] },
++Case { spec: [19, 4294967295, 3], status: 81, digest: 8840711928221354272, events: &[0, 1, 2] },
++Case { spec: [20, 0, 0], status: 0, digest: 8012387782751062284, events: &[0, 1, 2] },
++Case { spec: [20, 0, 1], status: 0, digest: 8012387782751062284, events: &[0, 1, 2] },
++Case { spec: [20, 0, 2], status: 49, digest: 7758404264127342198, events: &[0, 1] },
++Case { spec: [20, 0, 3], status: 81, digest: 8012387782751062284, events: &[0, 1, 2] },
++Case { spec: [20, 1, 0], status: 0, digest: 15026071016616423845, events: &[0, 1, 2] },
++Case { spec: [20, 1, 1], status: 0, digest: 15026071016616423845, events: &[0, 1, 2] },
++Case { spec: [20, 1, 2], status: 49, digest: 1012886439716087, events: &[0, 1] },
++Case { spec: [20, 1, 3], status: 81, digest: 15026071016616423845, events: &[0, 1, 2] },
++Case { spec: [20, 1000, 0], status: 0, digest: 13403243380178107526, events: &[0, 1, 2] },
++Case { spec: [20, 1000, 1], status: 0, digest: 13403243380178107526, events: &[0, 1, 2] },
++Case { spec: [20, 1000, 2], status: 49, digest: 4779977949091671132, events: &[0, 1] },
++Case { spec: [20, 1000, 3], status: 81, digest: 13403243380178107526, events: &[0, 1, 2] },
++Case { spec: [20, 4294967295, 0], status: 0, digest: 3239320233593015948, events: &[0, 1, 2] },
++Case { spec: [20, 4294967295, 1], status: 0, digest: 3239320233593015948, events: &[0, 1, 2] },
++Case { spec: [20, 4294967295, 2], status: 49, digest: 4833458002668762102, events: &[0, 1] },
++Case { spec: [20, 4294967295, 3], status: 81, digest: 3239320233593015948, events: &[0, 1, 2] },
++Case { spec: [21, 0, 0], status: 0, digest: 9741565116298652113, events: &[0, 1, 2] },
++Case { spec: [21, 0, 1], status: 0, digest: 9741565116298652113, events: &[0, 1, 2] },
++Case { spec: [21, 0, 2], status: 49, digest: 6599025914548202847, events: &[0, 1] },
++Case { spec: [21, 0, 3], status: 81, digest: 9741565116298652113, events: &[0, 1, 2] },
++Case { spec: [21, 1, 0], status: 0, digest: 3512671588305532886, events: &[0, 1, 2] },
++Case { spec: [21, 1, 1], status: 0, digest: 3512671588305532886, events: &[0, 1, 2] },
++Case { spec: [21, 1, 2], status: 49, digest: 12259968622991462056, events: &[0, 1] },
++Case { spec: [21, 1, 3], status: 81, digest: 3512671588305532886, events: &[0, 1, 2] },
++Case { spec: [21, 1000, 0], status: 0, digest: 18287949430740419385, events: &[0, 1, 2] },
++Case { spec: [21, 1000, 1], status: 0, digest: 18287949430740419385, events: &[0, 1, 2] },
++Case { spec: [21, 1000, 2], status: 49, digest: 18093021582860336519, events: &[0, 1] },
++Case { spec: [21, 1000, 3], status: 81, digest: 18287949430740419385, events: &[0, 1, 2] },
++Case { spec: [21, 4294967295, 0], status: 0, digest: 1067077000399808871, events: &[0, 1, 2] },
++Case { spec: [21, 4294967295, 1], status: 0, digest: 1067077000399808871, events: &[0, 1, 2] },
++Case { spec: [21, 4294967295, 2], status: 49, digest: 15857136125327542937, events: &[0, 1] },
++Case { spec: [21, 4294967295, 3], status: 81, digest: 1067077000399808871, events: &[0, 1, 2] },
++Case { spec: [22, 0, 0], status: 0, digest: 14036680716295107325, events: &[0, 1, 2] },
++Case { spec: [22, 0, 1], status: 0, digest: 14036680716295107325, events: &[0, 1, 2] },
++Case { spec: [22, 0, 2], status: 49, digest: 12405033329683519547, events: &[0, 1] },
++Case { spec: [22, 0, 3], status: 81, digest: 14036680716295107325, events: &[0, 1, 2] },
++Case { spec: [22, 1, 0], status: 0, digest: 354795178329334748, events: &[0, 1, 2] },
++Case { spec: [22, 1, 1], status: 0, digest: 354795178329334748, events: &[0, 1, 2] },
++Case { spec: [22, 1, 2], status: 49, digest: 7503558267321811586, events: &[0, 1] },
++Case { spec: [22, 1, 3], status: 81, digest: 354795178329334748, events: &[0, 1, 2] },
++Case { spec: [22, 1000, 0], status: 0, digest: 15124245528447035539, events: &[0, 1, 2] },
++Case { spec: [22, 1000, 1], status: 0, digest: 15124245528447035539, events: &[0, 1, 2] },
++Case { spec: [22, 1000, 2], status: 49, digest: 16051457988190060053, events: &[0, 1] },
++Case { spec: [22, 1000, 3], status: 81, digest: 15124245528447035539, events: &[0, 1, 2] },
++Case { spec: [22, 4294967295, 0], status: 0, digest: 1254446270389513341, events: &[0, 1, 2] },
++Case { spec: [22, 4294967295, 1], status: 0, digest: 1254446270389513341, events: &[0, 1, 2] },
++Case { spec: [22, 4294967295, 2], status: 49, digest: 11676485492354521531, events: &[0, 1] },
++Case { spec: [22, 4294967295, 3], status: 81, digest: 1254446270389513341, events: &[0, 1, 2] },
++Case { spec: [23, 0, 0], status: 0, digest: 16123024551857645007, events: &[0, 1, 2] },
++Case { spec: [23, 0, 1], status: 0, digest: 16123024551857645007, events: &[0, 1, 2] },
++Case { spec: [23, 0, 2], status: 49, digest: 16894186134986892605, events: &[0, 1] },
++Case { spec: [23, 0, 3], status: 81, digest: 16123024551857645007, events: &[0, 1, 2] },
++Case { spec: [23, 1, 0], status: 0, digest: 7727304759230981516, events: &[0, 1, 2] },
++Case { spec: [23, 1, 1], status: 0, digest: 7727304759230981516, events: &[0, 1, 2] },
++Case { spec: [23, 1, 2], status: 49, digest: 14323780406772337358, events: &[0, 1] },
++Case { spec: [23, 1, 3], status: 81, digest: 7727304759230981516, events: &[0, 1, 2] },
++Case { spec: [23, 1000, 0], status: 0, digest: 12014941222039477847, events: &[0, 1, 2] },
++Case { spec: [23, 1000, 1], status: 0, digest: 12014941222039477847, events: &[0, 1, 2] },
++Case { spec: [23, 1000, 2], status: 49, digest: 9353246678384639557, events: &[0, 1] },
++Case { spec: [23, 1000, 3], status: 81, digest: 12014941222039477847, events: &[0, 1, 2] },
++Case { spec: [23, 4294967295, 0], status: 0, digest: 2038397627702833557, events: &[0, 1, 2] },
++Case { spec: [23, 4294967295, 1], status: 0, digest: 2038397627702833557, events: &[0, 1, 2] },
++Case { spec: [23, 4294967295, 2], status: 49, digest: 5354351040272623015, events: &[0, 1] },
++Case { spec: [23, 4294967295, 3], status: 81, digest: 2038397627702833557, events: &[0, 1, 2] },
++Case { spec: [24, 0, 0], status: 0, digest: 18163121406039885916, events: &[0, 1, 2] },
++Case { spec: [24, 0, 1], status: 0, digest: 18163121406039885916, events: &[0, 1, 2] },
++Case { spec: [24, 0, 2], status: 49, digest: 2520698996583756186, events: &[0, 1] },
++Case { spec: [24, 0, 3], status: 81, digest: 18163121406039885916, events: &[0, 1, 2] },
++Case { spec: [24, 1, 0], status: 0, digest: 16965239724427769221, events: &[0, 1, 2] },
++Case { spec: [24, 1, 1], status: 0, digest: 16965239724427769221, events: &[0, 1, 2] },
++Case { spec: [24, 1, 2], status: 49, digest: 3981325780643277547, events: &[0, 1] },
++Case { spec: [24, 1, 3], status: 81, digest: 16965239724427769221, events: &[0, 1, 2] },
++Case { spec: [24, 1000, 0], status: 0, digest: 14683545272174614274, events: &[0, 1, 2] },
++Case { spec: [24, 1000, 1], status: 0, digest: 14683545272174614274, events: &[0, 1, 2] },
++Case { spec: [24, 1000, 2], status: 49, digest: 9078925849842958980, events: &[0, 1] },
++Case { spec: [24, 1000, 3], status: 81, digest: 14683545272174614274, events: &[0, 1, 2] },
++Case { spec: [24, 4294967295, 0], status: 0, digest: 8287080920240157148, events: &[0, 1, 2] },
++Case { spec: [24, 4294967295, 1], status: 0, digest: 8287080920240157148, events: &[0, 1, 2] },
++Case { spec: [24, 4294967295, 2], status: 49, digest: 11113912432784525082, events: &[0, 1] },
++Case { spec: [24, 4294967295, 3], status: 81, digest: 8287080920240157148, events: &[0, 1, 2] },
++Case { spec: [25, 0, 0], status: 0, digest: 5295590016539764877, events: &[0, 1, 2] },
++Case { spec: [25, 0, 1], status: 0, digest: 5295590016539764877, events: &[0, 1, 2] },
++Case { spec: [25, 0, 2], status: 49, digest: 5822494815580645087, events: &[0, 1] },
++Case { spec: [25, 0, 3], status: 81, digest: 5295590016539764877, events: &[0, 1, 2] },
++Case { spec: [25, 1, 0], status: 0, digest: 2708643397355398498, events: &[0, 1, 2] },
++Case { spec: [25, 1, 1], status: 0, digest: 2708643397355398498, events: &[0, 1, 2] },
++Case { spec: [25, 1, 2], status: 49, digest: 12286567845766354952, events: &[0, 1] },
++Case { spec: [25, 1, 3], status: 81, digest: 2708643397355398498, events: &[0, 1, 2] },
++Case { spec: [25, 1000, 0], status: 0, digest: 12641200751779970949, events: &[0, 1, 2] },
++Case { spec: [25, 1000, 1], status: 0, digest: 12641200751779970949, events: &[0, 1, 2] },
++Case { spec: [25, 1000, 2], status: 49, digest: 9865969600595335127, events: &[0, 1] },
++Case { spec: [25, 1000, 3], status: 81, digest: 12641200751779970949, events: &[0, 1, 2] },
++Case { spec: [25, 4294967295, 0], status: 0, digest: 3272715189274885095, events: &[0, 1, 2] },
++Case { spec: [25, 4294967295, 1], status: 0, digest: 3272715189274885095, events: &[0, 1, 2] },
++Case { spec: [25, 4294967295, 2], status: 49, digest: 14896127530276504085, events: &[0, 1] },
++Case { spec: [25, 4294967295, 3], status: 81, digest: 3272715189274885095, events: &[0, 1, 2] },
++Case { spec: [26, 0, 0], status: 0, digest: 15812470821404045216, events: &[0, 1, 2] },
++Case { spec: [26, 0, 1], status: 0, digest: 15812470821404045216, events: &[0, 1, 2] },
++Case { spec: [26, 0, 2], status: 49, digest: 18234303841875855962, events: &[0, 1] },
++Case { spec: [26, 0, 3], status: 81, digest: 15812470821404045216, events: &[0, 1, 2] },
++Case { spec: [26, 1, 0], status: 0, digest: 5350924275243066745, events: &[0, 1, 2] },
++Case { spec: [26, 1, 1], status: 0, digest: 5350924275243066745, events: &[0, 1, 2] },
++Case { spec: [26, 1, 2], status: 49, digest: 12375353572613771899, events: &[0, 1] },
++Case { spec: [26, 1, 3], status: 81, digest: 5350924275243066745, events: &[0, 1, 2] },
++Case { spec: [26, 1000, 0], status: 0, digest: 16717156264398079930, events: &[0, 1, 2] },
++Case { spec: [26, 1000, 1], status: 0, digest: 16717156264398079930, events: &[0, 1, 2] },
++Case { spec: [26, 1000, 2], status: 49, digest: 11467574766544847232, events: &[0, 1] },
++Case { spec: [26, 1000, 3], status: 81, digest: 16717156264398079930, events: &[0, 1, 2] },
++Case { spec: [26, 4294967295, 0], status: 0, digest: 8823218884487217696, events: &[0, 1, 2] },
++Case { spec: [26, 4294967295, 1], status: 0, digest: 8823218884487217696, events: &[0, 1, 2] },
++Case { spec: [26, 4294967295, 2], status: 49, digest: 592527167910951642, events: &[0, 1] },
++Case { spec: [26, 4294967295, 3], status: 81, digest: 8823218884487217696, events: &[0, 1, 2] },
++Case { spec: [27, 0, 0], status: 0, digest: 16450582898090686511, events: &[0, 1, 2] },
++Case { spec: [27, 0, 1], status: 0, digest: 16450582898090686511, events: &[0, 1, 2] },
++Case { spec: [27, 0, 2], status: 49, digest: 18177885415383803417, events: &[0, 1] },
++Case { spec: [27, 0, 3], status: 81, digest: 16450582898090686511, events: &[0, 1, 2] },
++Case { spec: [27, 1, 0], status: 0, digest: 1244456402011177520, events: &[0, 1, 2] },
++Case { spec: [27, 1, 1], status: 0, digest: 1244456402011177520, events: &[0, 1, 2] },
++Case { spec: [27, 1, 2], status: 49, digest: 81122872883255934, events: &[0, 1] },
++Case { spec: [27, 1, 3], status: 81, digest: 1244456402011177520, events: &[0, 1, 2] },
++Case { spec: [27, 1000, 0], status: 0, digest: 3539708627504878327, events: &[0, 1, 2] },
++Case { spec: [27, 1000, 1], status: 0, digest: 3539708627504878327, events: &[0, 1, 2] },
++Case { spec: [27, 1000, 2], status: 49, digest: 3998187602630906625, events: &[0, 1] },
++Case { spec: [27, 1000, 3], status: 81, digest: 3539708627504878327, events: &[0, 1, 2] },
++Case { spec: [27, 4294967295, 0], status: 0, digest: 6936402970414116849, events: &[0, 1, 2] },
++Case { spec: [27, 4294967295, 1], status: 0, digest: 6936402970414116849, events: &[0, 1, 2] },
++Case { spec: [27, 4294967295, 2], status: 49, digest: 15215781745577089511, events: &[0, 1] },
++Case { spec: [27, 4294967295, 3], status: 81, digest: 6936402970414116849, events: &[0, 1, 2] },
++Case { spec: [28, 0, 0], status: 0, digest: 14266279641153508592, events: &[0, 1, 2] },
++Case { spec: [28, 0, 1], status: 0, digest: 14266279641153508592, events: &[0, 1, 2] },
++Case { spec: [28, 0, 2], status: 49, digest: 14421239402467450610, events: &[0, 1] },
++Case { spec: [28, 0, 3], status: 81, digest: 14266279641153508592, events: &[0, 1, 2] },
++Case { spec: [28, 1, 0], status: 0, digest: 12289374175579479385, events: &[0, 1, 2] },
++Case { spec: [28, 1, 1], status: 0, digest: 12289374175579479385, events: &[0, 1, 2] },
++Case { spec: [28, 1, 2], status: 49, digest: 14543331289275432587, events: &[0, 1] },
++Case { spec: [28, 1, 3], status: 81, digest: 12289374175579479385, events: &[0, 1, 2] },
++Case { spec: [28, 1000, 0], status: 0, digest: 4687735787830354018, events: &[0, 1, 2] },
++Case { spec: [28, 1000, 1], status: 0, digest: 4687735787830354018, events: &[0, 1, 2] },
++Case { spec: [28, 1000, 2], status: 49, digest: 4725726990153716384, events: &[0, 1] },
++Case { spec: [28, 1000, 3], status: 81, digest: 4687735787830354018, events: &[0, 1, 2] },
++Case { spec: [28, 4294967295, 0], status: 0, digest: 14721421899877940592, events: &[0, 1, 2] },
++Case { spec: [28, 4294967295, 1], status: 0, digest: 14721421899877940592, events: &[0, 1, 2] },
++Case { spec: [28, 4294967295, 2], status: 49, digest: 16974983381203302258, events: &[0, 1] },
++Case { spec: [28, 4294967295, 3], status: 81, digest: 14721421899877940592, events: &[0, 1, 2] },
++Case { spec: [29, 0, 0], status: 0, digest: 8222594830686435166, events: &[0, 1, 2] },
++Case { spec: [29, 0, 1], status: 0, digest: 8222594830686435166, events: &[0, 1, 2] },
++Case { spec: [29, 0, 2], status: 49, digest: 3254072186903854248, events: &[0, 1] },
++Case { spec: [29, 0, 3], status: 81, digest: 8222594830686435166, events: &[0, 1, 2] },
++Case { spec: [29, 1, 0], status: 0, digest: 4973782167086981541, events: &[0, 1, 2] },
++Case { spec: [29, 1, 1], status: 0, digest: 4973782167086981541, events: &[0, 1, 2] },
++Case { spec: [29, 1, 2], status: 49, digest: 16003470537223594235, events: &[0, 1] },
++Case { spec: [29, 1, 3], status: 81, digest: 4973782167086981541, events: &[0, 1, 2] },
++Case { spec: [29, 1000, 0], status: 0, digest: 13931569209999378918, events: &[0, 1, 2] },
++Case { spec: [29, 1000, 1], status: 0, digest: 13931569209999378918, events: &[0, 1, 2] },
++Case { spec: [29, 1000, 2], status: 49, digest: 4825827686753329136, events: &[0, 1] },
++Case { spec: [29, 1000, 3], status: 81, digest: 13931569209999378918, events: &[0, 1, 2] },
++Case { spec: [29, 4294967295, 0], status: 0, digest: 6894206853762979144, events: &[0, 1, 2] },
++Case { spec: [29, 4294967295, 1], status: 0, digest: 6894206853762979144, events: &[0, 1, 2] },
++Case { spec: [29, 4294967295, 2], status: 49, digest: 3415327858713922430, events: &[0, 1] },
++Case { spec: [29, 4294967295, 3], status: 81, digest: 6894206853762979144, events: &[0, 1, 2] },
++Case { spec: [30, 0, 0], status: 0, digest: 12993799620006007376, events: &[0, 1, 2] },
++Case { spec: [30, 0, 1], status: 0, digest: 12993799620006007376, events: &[0, 1, 2] },
++Case { spec: [30, 0, 2], status: 49, digest: 6986524265704662966, events: &[0, 1] },
++Case { spec: [30, 0, 3], status: 81, digest: 12993799620006007376, events: &[0, 1, 2] },
++Case { spec: [30, 1, 0], status: 0, digest: 5601881374887667625, events: &[0, 1, 2] },
++Case { spec: [30, 1, 1], status: 0, digest: 5601881374887667625, events: &[0, 1, 2] },
++Case { spec: [30, 1, 2], status: 49, digest: 17104402971579483575, events: &[0, 1] },
++Case { spec: [30, 1, 3], status: 81, digest: 5601881374887667625, events: &[0, 1, 2] },
++Case { spec: [30, 1000, 0], status: 0, digest: 1154775299298607022, events: &[0, 1, 2] },
++Case { spec: [30, 1000, 1], status: 0, digest: 1154775299298607022, events: &[0, 1, 2] },
++Case { spec: [30, 1000, 2], status: 49, digest: 10953748795476871944, events: &[0, 1] },
++Case { spec: [30, 1000, 3], status: 81, digest: 1154775299298607022, events: &[0, 1, 2] },
++Case { spec: [30, 4294967295, 0], status: 0, digest: 11142739222617630672, events: &[0, 1, 2] },
++Case { spec: [30, 4294967295, 1], status: 0, digest: 11142739222617630672, events: &[0, 1, 2] },
++Case { spec: [30, 4294967295, 2], status: 49, digest: 6866178811333506870, events: &[0, 1] },
++Case { spec: [30, 4294967295, 3], status: 81, digest: 11142739222617630672, events: &[0, 1, 2] },
++Case { spec: [31, 0, 0], status: 0, digest: 467649277437026355, events: &[0, 1, 2] },
++Case { spec: [31, 0, 1], status: 0, digest: 467649277437026355, events: &[0, 1, 2] },
++Case { spec: [31, 0, 2], status: 49, digest: 8904356570401521857, events: &[0, 1] },
++Case { spec: [31, 0, 3], status: 81, digest: 467649277437026355, events: &[0, 1, 2] },
++Case { spec: [31, 1, 0], status: 0, digest: 7870287752568976728, events: &[0, 1, 2] },
++Case { spec: [31, 1, 1], status: 0, digest: 7870287752568976728, events: &[0, 1, 2] },
++Case { spec: [31, 1, 2], status: 49, digest: 15401475006343463762, events: &[0, 1] },
++Case { spec: [31, 1, 3], status: 81, digest: 7870287752568976728, events: &[0, 1, 2] },
++Case { spec: [31, 1000, 0], status: 0, digest: 12028562977222412827, events: &[0, 1, 2] },
++Case { spec: [31, 1000, 1], status: 0, digest: 12028562977222412827, events: &[0, 1, 2] },
++Case { spec: [31, 1000, 2], status: 49, digest: 10222574819278173609, events: &[0, 1] },
++Case { spec: [31, 1000, 3], status: 81, digest: 12028562977222412827, events: &[0, 1, 2] },
++Case { spec: [31, 4294967295, 0], status: 0, digest: 2071769429842362041, events: &[0, 1, 2] },
++Case { spec: [31, 4294967295, 1], status: 0, digest: 2071769429842362041, events: &[0, 1, 2] },
++Case { spec: [31, 4294967295, 2], status: 49, digest: 397252032421844267, events: &[0, 1] },
++Case { spec: [31, 4294967295, 3], status: 81, digest: 2071769429842362041, events: &[0, 1, 2] },
+ ];
+ const BINDINGS: &[(u64,u32,u32,u32,u32)] = &[
+ (0,0,0,8388608,2147483648),
+diff --git a/src/nvidia/src/rmapi/channel_image.rs b/src/nvidia/src/rmapi/channel_image.rs
+index e4ada16..025a148 100644
+--- a/src/nvidia/src/rmapi/channel_image.rs
++++ b/src/nvidia/src/rmapi/channel_image.rs
+@@ -161,8 +161,9 @@ pub fn ramfc_words(
+ ) -> NvStatus {
+     let word = |offset: u32| (offset, get(memory, offset));
+     let config = if parameters.flag_3f9 { 0x100 } else { 0 };
+-    // GP_BASE, GP_BASE_HI, GP_PUT, GP_GET; SIGNATURE; PB_HEADER; SUBDEVICE; ACQUIRE; the
+-    // timeslice word; the channel id; HCE_CTRL; the VEID.
++    // GP_BASE, GP_BASE_HI, GP_PUT, GP_GET; SIGNATURE; PB_HEADER; SUBDEVICE; the PBDMA
++    // status word (+0x9c, hwtest 16: stock writes 0x100); ACQUIRE; the timeslice word;
++    // the channel id; HCE_CTRL; the VEID.
+     let result = sink(Op::Write(&[
+         word(0x48),
+         word(0x4c),
+@@ -171,6 +172,7 @@ pub fn ramfc_words(
+         word(0x10),
+         word(0x84),
+         word(0x94),
++        word(0x9c),
+         word(0x30),
+         word(0xf8),
+         word(0xe8),
+diff --git a/src/nvidia/src/rmapi/channel_tests.rs b/src/nvidia/src/rmapi/channel_tests.rs
+index 8f1c268..ef1c752 100644
+--- a/src/nvidia/src/rmapi/channel_tests.rs
++++ b/src/nvidia/src/rmapi/channel_tests.rs
+@@ -1253,7 +1253,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
+     let made = table.channel(1, 0x21).unwrap();
+     assert_eq!((made.id, made.veid, made.userd), (1, 0, 0x7_eee3_0000));
+     let block = 0x7_fdb9_6000;
+-    let traced: [(u32, u32); 28] = [
++    let traced: [(u32, u32); 29] = [
+         (0x200, 0xfdf6_4c00),
+         (0x204, 7),
+         (0x208, 0xffff_ffff),
+@@ -1275,6 +1275,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
+         (0x10, 0xface),
+         (0x84, 0x2040_0000),
+         (0x94, 0x3000_0001),
++        (0x9c, 0x100),
+         (0x30, 0x7fff_f902),
+         (0xf8, 0x1000_3080),
+         (0xe8, 1),
+@@ -3409,7 +3410,8 @@ fn ramfc_write_list_reproduces_the_encoder() {
+         assert_eq!(built[..], expected[..]);
+         // The slot order of `_nv028300rm`.
+         let mut slots = vec![
+-            0x48, 0x4c, 0x00, 0x14, 0x10, 0x84, 0x94, 0x30, 0xf8, 0xe8, 0xe4, 0xfc, 0x218, 0xf4,
++            0x48, 0x4c, 0x00, 0x14, 0x10, 0x84, 0x94, 0x9c, 0x30, 0xf8, 0xe8, 0xe4, 0xfc, 0x218,
++            0xf4,
+         ];
+         if buffer.is_some() {
+             slots.extend([0x220, 0x224]);
+-- 
+2.56.1
+

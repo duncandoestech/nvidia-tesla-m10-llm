@@ -1,0 +1,11 @@
+== hy1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10)
+  hy1-r1 fresh write 19.5 read 27.2 draft 340/604
+  hy1-r2 fresh write 19.5 read 44.9 draft 315/537
+PROF drafter calls 1188, 13.448 ms a call
+PROF T=2-4 steps 573 gpu 78.293 ms/step, before-step gap 14.553 ms | embed 0.031 | mix+ctl 7.789 | norms 0.656 | qkv 8.3
+== hy0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_MTS=0)
+  hy0-r1 fresh write 18.9 read 27.5 draft 335/646
+  hy0-r2 fresh write 18.2 read 42.7 draft 243/524
+PROF drafter calls 1182, 13.379 ms a call
+PROF T=2-4 steps 561 gpu 79.002 ms/step, before-step gap 14.413 ms | embed 0.031 | mix+ctl 7.832 | norms 0.651 | qkv 8.3
+ab4 DONE
