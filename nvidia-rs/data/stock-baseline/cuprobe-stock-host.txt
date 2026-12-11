@@ -1,0 +1,18 @@
+STEP cuInit           rc=0 CUDA_SUCCESS
+STEP DriverVersion    rc=0 CUDA_SUCCESS 13000
+STEP DeviceGetCount   rc=0 CUDA_SUCCESS 1
+STEP DeviceGet        rc=0 CUDA_SUCCESS
+STEP DeviceGetName    rc=0 CUDA_SUCCESS Tesla M10
+STEP DeviceTotalMem   rc=0 CUDA_SUCCESS 8120 MiB
+INFO cc=5.0 sms=5
+STEP CtxCreate        rc=0 CUDA_SUCCESS
+STEP MemAlloc         rc=0 CUDA_SUCCESS 4 MiB at 0xd01ee0000
+STEP MemcpyHtoD       rc=0 CUDA_SUCCESS
+STEP MemcpyDtoH       rc=0 CUDA_SUCCESS mismatches=0
+STEP MemsetD32        rc=0 CUDA_SUCCESSSTEP CtxSync          rc=0 CUDA_SUCCESS
+STEP ModuleLoadPTX    rc=0 CUDA_SUCCESS
+STEP GetFunction      rc=0 CUDA_SUCCESS
+STEP LaunchKernel     rc=0 CUDA_SUCCESS
+STEP CtxSync          rc=0 CUDA_SUCCESS
+STEP MemcpyDtoH       rc=0 CUDA_SUCCESS kernel_mismatches=0
+RESULT PASS

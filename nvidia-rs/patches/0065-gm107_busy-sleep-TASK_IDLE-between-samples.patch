@@ -1,0 +1,27 @@
+From 94138adfdd2b5fd2b21ea1b529952adbe06b7a0b Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:58:44 -0600
+Subject: [PATCH 65/74] gm107_busy: sleep TASK_IDLE between samples
+
+usleep_range sleeps uninterruptibly, so the sampler showed in D state
+and added 1 to the load average.
+---
+ kernel-open/nvidia/pci_driver.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
+index 230bf57..5a794d7 100644
+--- a/kernel-open/nvidia/pci_driver.c
++++ b/kernel-open/nvidia/pci_driver.c
+@@ -260,7 +260,7 @@ static int nv_rs_gm107_busy_fn(void *arg)
+                 nv_rs_gm107_busy[i].copy++;
+         }
+         mutex_unlock(&nv_rs_gm107_clk_lock);
+-        usleep_range(us, us + us / 4);
++        usleep_range_state(us, us + us / 4, TASK_IDLE); /* idle: not D state, no load */
+     }
+     return 0;
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,72 @@
+diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
+index b1b169b..6775638 100644
+--- a/kernel-open/nvidia/rmapi_node.c
++++ b/kernel-open/nvidia/rmapi_node.c
+@@ -298,7 +298,7 @@ module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb,
+ static unsigned int force_p2p = 0x11;
+ module_param(force_p2p, uint, 0444);
+ MODULE_PARM_DESC(force_p2p,
+-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
++                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics; 0x1011 = also report P2P on GM10x / Tesla M10)");
+ module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+ 
+ /*
+diff --git a/src/nvidia/src/rmapi/client.rs b/src/nvidia/src/rmapi/client.rs
+index 984a8b5..ea12bca 100644
+--- a/src/nvidia/src/rmapi/client.rs
++++ b/src/nvidia/src/rmapi/client.rs
+@@ -31,6 +31,10 @@ pub const ATTACH_ALL_PROBED: u32 = 0xffff;
+ pub const FORCE_P2P_DEFAULT: u32 = 0x11;
+ /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
+ pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
++/// Opt-in bit in `force_p2p` (`0x1011`): report PCIe P2P on GM10x (Tesla M10) dies, which stock and
++/// the default report as GPU_NOT_SUPPORTED. Only for dies whose switch ports route peer traffic
++/// directly (ACS P2P redirect off) on a host with an identity IOMMU domain.
++pub const FORCE_P2P_GM10X_BIT: u32 = 0x1000;
+ /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
+ pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
+ 
+diff --git a/src/nvidia/src/rmapi/system.rs b/src/nvidia/src/rmapi/system.rs
+index 4baf648..863bf1d 100644
+--- a/src/nvidia/src/rmapi/system.rs
++++ b/src/nvidia/src/rmapi/system.rs
+@@ -330,6 +330,9 @@ impl SystemView for GpuTable {
+         self.force_p2p
+     }
+     fn pcie_p2p_unsupported(&self, gpu_a: u32, gpu_b: u32) -> bool {
++        if self.force_p2p & crate::rmapi::client::FORCE_P2P_GM10X_BIT != 0 {
++            return false;
++        }
+         // PMC_BOOT_0 architecture [28:24]: 0x11 = GM10x (GM107 0x117, GM108 0x118); GM20x is 0x12.
+         let gm10x = |id: u32| {
+             self.gpus
+@@ -494,6 +497,29 @@ mod tests {
+         assert_eq!(bytes[72 + 8], 0x3d);
+     }
+     #[test]
++    fn gm10x_p2p_off_unless_opted_in() {
++        let mut table = GpuTable::new();
++        for (index, bus) in [0x03u8, 0x04].into_iter().enumerate() {
++            let gpu = Gpu {
++                card: card(bus, index as u32),
++                extra: 0,
++                excluded: false,
++                attached: None,
++                facts: Some(crate::rmapi::gpu::GpuFacts::new(
++                    0x1170_00a2,
++                    0x13bd_10de,
++                    0x1160_10de,
++                    0xa2,
++                )),
++                opens: 0,
++            };
++            assert_eq!(table.add(gpu), Ok(index));
++        }
++        assert!(table.pcie_p2p_unsupported(0x0300, 0x0400));
++        table.force_p2p |= crate::rmapi::client::FORCE_P2P_GM10X_BIT;
++        assert!(!table.pcie_p2p_unsupported(0x0300, 0x0400));
++    }
++    #[test]
+     fn memory_block_size_is_latched() {
+         let mut latched = 0;
+         assert_eq!(sys_params(&mut latched, &0x8000_0000u64.to_le_bytes()), 0);

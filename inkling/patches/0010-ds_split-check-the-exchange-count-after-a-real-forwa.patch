@@ -1,0 +1,45 @@
+From b9b990e0887f4c0eef592c9da7a443eb89ea9c87 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:22:45 -0600
+Subject: [PATCH 10/20] ds_split: check the exchange count after a real forward
+ (graph replays keep xidx)
+
+---
+ ink2_v1.cu | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 1fe34da..f994e4b 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -2007,8 +2007,7 @@ struct Engine {
+         int hp[DBLK];
+         for (int i = 0; i < DBLK; ++i) hp[i] = P + i;
+         if (ds_split) {   // m10-opt: exchanges 120.. of this forward's sequence numbers (a forward uses 97)
+-            if (K.xidx > 120) throw std::runtime_error("ds_split: the forward used more than 120 exchanges");
+-            K.xidx = 120;
++            K.xidx = 120;   // a replayed graph leaves xidx as it was: set, not checked (forward_body checks)
+         }
+         CK(cudaMemcpyAsync(D.bpos, hp, R * sizeof(int), cudaMemcpyHostToDevice, K.st));
+         CK(cudaMemcpyAsync(K.x0, h_x0, (size_t) N * 4, cudaMemcpyHostToDevice, K.st));   // the anchor's embedding row (embed(0, a))
+@@ -3387,7 +3386,7 @@ struct Engine {
+             if (it == K.graphs.end()) {
+                 g_pcap = true;
+                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+-                forward_body(c, T, nparts, all_rows);
++                forward_body(c, T, nparts, all_rows); if (ds_split && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
+                 cudaGraph_t gr;
+                 CK(cudaStreamEndCapture(K.st, &gr));
+                 cudaGraphExec_t ex;
+@@ -3398,7 +3397,7 @@ struct Engine {
+             }
+             CK(cudaGraphLaunch(it->second, K.st));
+         } else {
+-            forward_body(c, T, nparts, all_rows);
++            forward_body(c, T, nparts, all_rows); if (ds_split && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
+         }
+         if (dev_amax && want_logits)   // p47
+             CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4,
+-- 
+2.56.1
+

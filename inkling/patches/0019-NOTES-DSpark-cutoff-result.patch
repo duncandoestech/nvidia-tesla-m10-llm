@@ -1,0 +1,24 @@
+From 46fc200bffce9b5dc8b6a55102f4c5b23f37ab07 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:27:40 -0600
+Subject: [PATCH 19/20] NOTES: DSpark cutoff result
+
+---
+ NOTES-m10-opt.md | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/NOTES-m10-opt.md b/NOTES-m10-opt.md
+index 006883a..f349970 100644
+--- a/NOTES-m10-opt.md
++++ b/NOTES-m10-opt.md
+@@ -31,6 +31,7 @@ writing after the 30k read 17.4 / 15.2 (start 15.4), smoke same text as 1-die.
+ Reading (read30k) is unchanged (~126-129 t/s): these are writing-path changes.
+ 
+ ## What did not help
++- Lower DSpark cutoff with the cheaper drafter: INK2_DS_PMIN 0.5 = 20.0-20.4 t/s, 0.3 = 17.4-18.1 (0.7 stays).
+ - DFlash 2 with its FFN split the same way (INK2_D2_SPLIT=1, kept as a switch): 100 -> 80 ms a step and 44 % of tokens drafted,
+   but 21.1-21.7 t/s fresh write against DSpark at 22.6-22.8 (DSpark stays).
+ - k_fp4_mts for gate_up (slower than rows7 per pick).
+-- 
+2.56.1
+

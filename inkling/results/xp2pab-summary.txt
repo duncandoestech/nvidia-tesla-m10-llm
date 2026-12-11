@@ -1,0 +1,11 @@
+== xoff (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1 -e INK2_XP2P=0)
+  xoff-r1 fresh write 21.8 read 24.7 draft 296/572
+  xoff-r1 read30k write 17.7 read 129.6 draft 206/285
+  xoff-r2 fresh write 23.2 read 45.0 draft 357/633
+  xoff-r2 read30k write 17.9 read 130.2 draft 203/277
+== xon (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1 -e INK2_XP2P=1)
+  xon-r1 fresh write 22.8 read 27.4 draft 318/605
+  xon-r1 read30k write 18.3 read 129.5 draft 201/258
+  xon-r2 fresh write 23.6 read 44.3 draft 377/682
+  xon-r2 read30k write 18.2 read 130.0 draft 193/231
+xp2pab DONE

@@ -1,0 +1,98 @@
+From bd38dc96bc94c8fba26c694a5c285930ef3c54a4 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:05:57 -0600
+Subject: [PATCH 08/20] draft windows as CUDA graphs (INK2_GRAF_WIN, keyed by
+ parts/T/all_rows); staged window GEMV wired (INK2_T1TTS=min T, off)
+
+---
+ ink2_v1.cu | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 08abc77..6a1386b 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -66,7 +66,8 @@ static inline void prof_mark(cudaStream_t st, int tag) {
+     cudaEventRecord(e, st);
+     g_pev.push_back({e, tag});
+ }
+-#define PM(K, tag) do { if (g_prof && (K).c == 0) prof_mark((K).st, tag); } while (0)
++static thread_local bool g_pcap = false;   // a graph is being captured on this thread: no marks
++#define PM(K, tag) do { if (g_prof && (K).c == 0 && !g_pcap) prof_mark((K).st, tag); } while (0)
+ static void prof_step(int T, double t_start) {
+     const int b = T == 1 ? 0 : T <= 4 ? 1 : T <= 16 ? 2 : 3;
+     for (size_t i = 1; i < g_pev.size(); ++i) {
+@@ -265,6 +266,7 @@ struct Engine {
+     int r7tpb = getenv("INK2_R7TPB") ? atoi(getenv("INK2_R7TPB")) : 256;
+     int r6wpb = getenv("INK2_R6WPB") ? atoi(getenv("INK2_R6WPB")) : 4;
+     // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
++    int t1tts_min = getenv("INK2_T1TTS") ? atoi(getenv("INK2_T1TTS")) : 0;   // m10-opt: windows of at least this many rows stage x in shared memory (0 off)
+     bool r32ldg = getenv("INK2_R32LDG") ? atoi(getenv("INK2_R32LDG")) != 0 : true;   // m10-opt: the router matrix reads x by __ldg
+     bool ctl_tf = getenv("INK2_CTL_TF") ? atoi(getenv("INK2_CTL_TF")) != 0 : true;   // m10-opt: controllers down, grid T first
+     bool mts_on = getenv("INK2_MTS") ? atoi(getenv("INK2_MTS")) != 0 : true;   // m10-opt: k_fp4_mts for draft windows
+@@ -294,7 +296,8 @@ struct Engine {
+     float* h_x0 = nullptr;   // p4c: page-locked (a graph's memcpy nodes read them at each replay)
+     int* h_pos = nullptr;
+     float* h_tau = nullptr;
+-    bool graf = getenv("INK2_GRAF") != nullptr;   // p4c: the writing path's forward as a CUDA graph (measured 21. 11.: no gain, off)
++    bool graf = getenv("INK2_GRAF") != nullptr;
++    bool graf_win = getenv("INK2_GRAF_WIN") ? atoi(getenv("INK2_GRAF_WIN")) != 0 : false;   // m10-opt: draft windows as graphs too (with INK2_GRAF)   // p4c: the writing path's forward as a CUDA graph (measured 21. 11.: no gain, off)
+     int pfc = RING >= 4096 ? 2048 : RING - SWA;   // p3: INK2_PF_CHUNK, tokens a reading chunk (p31: RING - SWA with a smaller ring)
+     int pf_min = 31;                          // p3: INK2_PF_MIN, shortest piece that goes the reading path (INK2_PF_OFF: never); p23: 41, was MAXT + 1; p27: 31
+     std::atomic<unsigned> pf_rec[NC];         // p3: the exchange each card has recorded
+@@ -1299,7 +1302,8 @@ struct Engine {
+     // p6c: T rows with k_gemv8_t1's sums (the same parts S as at T = 1)
+     template <int TT>
+     void t1tt(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, dim3 g, int S) {
+-        k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
++        if (t1tts_min > 0 && TT >= t1tts_min) k_gemv8_t1TTs<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);   // m10-opt
++        else k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+     }
+     void gemv8_t1T(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, int T) {
+         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
+@@ -3362,9 +3366,12 @@ struct Engine {
+         Card& K = cards[c];
+         const double prof_t0 = now_s();
+         CK(cudaSetDevice(K.dev));
+-        if (T == 1 && !all_rows && !dumping && graf) {   // p4c: replay (or first capture) this parts bucket's graph
+-            auto it = K.graphs.find(nparts);
++        const bool gw = graf && !dumping && s_invT <= 0.0f && (T == 1 ? !all_rows : graf_win);   // m10-opt: windows too (greedy only)
++        if ((T == 1 && !all_rows && !dumping && graf) || gw) {   // p4c: replay (or first capture) this parts bucket's graph
++            const int gkey = T == 1 && !all_rows ? nparts : (nparts << 8) | (T << 1) | (all_rows ? 1 : 0);
++            auto it = K.graphs.find(gkey);
+             if (it == K.graphs.end()) {
++                g_pcap = true;
+                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+                 forward_body(c, T, nparts, all_rows);
+                 cudaGraph_t gr;
+@@ -3372,7 +3379,8 @@ struct Engine {
+                 cudaGraphExec_t ex;
+                 CK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+                 CK(cudaGraphDestroy(gr));
+-                it = K.graphs.emplace(nparts, ex).first;
++                g_pcap = false;
++                it = K.graphs.emplace(gkey, ex).first;
+             }
+             CK(cudaGraphLaunch(it->second, K.st));
+         } else {
+@@ -3383,7 +3391,7 @@ struct Engine {
+                                  all_rows ? T : 1, cudaMemcpyDeviceToHost, K.st));
+         PM(K, 18);
+         CK(cudaStreamSynchronize(K.st));
+-        if (g_prof && c == 0 && !(T == 1 && graf)) prof_step(T, prof_t0);
++        if (g_prof && c == 0 && !(T == 1 && graf) && !gw) prof_step(T, prof_t0);
+     }
+     void forward_body(int c, int T, int nparts, bool all_rows) {
+         Card& K = cards[c];
+@@ -3559,7 +3567,7 @@ struct Engine {
+                 h_tau[t] = logf(fmaxf(((float) P + 1.0f) * (1.0f / log_floor), 1.0f)) * log_alpha + 1.0f;
+             }
+             int nparts = (n_past + T + KC - 1) / KC + 1;
+-            if (T == 1 && graf) {   // p4c: graphs by buckets of parts (empty parts return at once)
++            if ((T == 1 || graf_win) && graf) {   // p4c: graphs by buckets of parts (empty parts return at once; m10-opt: windows too)
+                 int b = 4;
+                 while (b < nparts) b <<= 1;
+                 nparts = std::min(b, cards[0].nparts_max);
+-- 
+2.56.1
+

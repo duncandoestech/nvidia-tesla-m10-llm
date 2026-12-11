@@ -1,0 +1,21 @@
+== d2b1 (-e INK2_D2_BLOCKS=1)
+  d2b1-r1 fresh write 17.5 read 20.6 draft 376/511
+  d2b1-r2 fresh write 16.7 read 30.7 draft 461/653
+PROF drafter calls 1187, 29.737 ms a call
+PROF T=2-4 steps 503 gpu 82.071 ms/step, before-step gap 29.682 ms | embed 0.032 | mix+ctl 8.965 | norms 0.659 | qkv 10.
+== d2b20 (-e INK2_D2_BLOCKS=20)
+  d2b20-r1 fresh write 17.3 read 21.6 draft 448/645
+  d2b20-r2 fresh write 17.5 read 31.3 draft 508/668
+PROF drafter calls 1186, 29.857 ms a call
+PROF T=2-4 steps 494 gpu 83.083 ms/step, before-step gap 29.655 ms | embed 0.032 | mix+ctl 8.898 | norms 0.657 | qkv 10.
+== d2b40 (-e INK2_D2_BLOCKS=40)
+  d2b40-r1 fresh write 17.3 read 22.0 draft 478/644
+  d2b40-r2 fresh write 17.3 read 30.9 draft 394/566
+PROF drafter calls 1185, 29.174 ms a call
+PROF T=2-4 steps 520 gpu 83.003 ms/step, before-step gap 28.894 ms | embed 0.032 | mix+ctl 8.890 | norms 0.655 | qkv 10.
+== dsp-sp10 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10)
+  dsp-sp10-r1 fresh write 19.2 read 26.6 draft 338/621
+  dsp-sp10-r2 fresh write 19.1 read 45.7 draft 309/554
+PROF drafter calls 1182, 13.435 ms a call
+PROF T=2-4 steps 566 gpu 79.287 ms/step, before-step gap 14.551 ms | embed 0.031 | mix+ctl 9.104 | norms 0.659 | qkv 8.3
+ab2 DONE

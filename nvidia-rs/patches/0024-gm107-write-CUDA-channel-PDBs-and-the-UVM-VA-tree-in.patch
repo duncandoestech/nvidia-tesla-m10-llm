@@ -1,0 +1,975 @@
+From 2e4166a94b1aa1f7b40a428fe38f3fd08e41df9d Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 08:43:47 -0600
+Subject: [PATCH 24/74] gm107: write CUDA-channel PDBs and the UVM VA tree in
+ Maxwell MMU v1 form
+
+rmapi: PdbWords::new takes a maxwell flag (address + aperture only, no
+VER2/64K or fault-replay bits); VaSpace gains a maxwell field with the
+40-bit limit 0xff_ffffffff (stock 580 GM107 mmiotrace: +0x200 = 0x00210000,
++0x208 = 0xff_ffffffff); gpu.rs gates on Facts::is_gm10x; subcontext PDB
+words at +0x298/+0x2a0 are not written on GM10x.
+
+kernel: uvm_node builds the CUDA VA space as a 2-level GF100 tree on
+Maxwell - 16 KiB VRAM dual-PDE root + small PTs sized from the mmu_ctl
+big-page shift, v1 PTEs via the legacy_hal::mmu_v1 encoders, committed
+with vidmem aperture and 2048 entries like the stock directory at
+0x210000; 2 MiB paths fall back to 4 KiB PTEs.
+
+Gates: fmt, clippy -D warnings, test --workspace --lib (971 passed).
+make modules skipped in-container (build-product config.json perms);
+hwtest builds the module.
+---
+ reports/kernel-module-codegen-validation.json | 146 ++++++------
+ src/nvidia/kernel/rmapi_engine.rs             |  22 ++
+ src/nvidia/kernel/rmapi_node.rs               |  59 +++++
+ src/nvidia/kernel/uvm_node.rs                 | 211 ++++++++++++++++--
+ src/nvidia/src/rmapi/channel.rs               |  16 +-
+ src/nvidia/src/rmapi/channel_image.rs         |  24 +-
+ src/nvidia/src/rmapi/gpu.rs                   |  16 +-
+ src/nvidia/src/rmapi/vaspace.rs               |  48 +++-
+ 8 files changed, 438 insertions(+), 104 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 697f1b6..5878588 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -20,47 +20,87 @@
+     "distinct_diagnostic_module_name": true,
+     "no_PCI_aliases": true
+   },
+-  "largest_conservative_function_stack_bytes": 1016,
++  "largest_conservative_function_stack_bytes": 1000,
+   "ibt_gate_enforced": true,
+-  "functions_without_endbr": 1524,
++  "functions_without_endbr": 3526,
+   "endbr64_at_every_function_entry_informational": false,
+-  "data_relocations_to_code": 222,
++  "data_relocations_to_code": 225,
+   "data_relocation_targets_without_endbr": 0,
+   "data_relocations_with_nonzero_addend": 0,
+   "unresolved_data_relocation_targets_in_code_sections": 0,
+   "ambiguous_truncated_names": 0,
+-  "unattributable_duplicate_names": 0,
++  "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "5e45baded72d36726529bb3a8ef0d854782ce90c250f3d5e13c7c56fbc009b22",
+-  "module_sha256": "612d8671cc32b70296439458ebc5653ce03013d1d745e1400ae76421b304c098",
++  "object_sha256": "24a9fe29dc0bd6614634509c47f04b1579261133dff8d67acfec2391f0fe1214",
++  "module_sha256": "b13c8cdf825df6b638bec93d0b9ff75e99659ba2305218f251dcca2c54241a6a",
+   "undefined_kernel_symbols": [
++    "                 U BUG_func",
++    "                 U __SCT__might_resched",
++    "                 U __SCT__preempt_schedule",
++    "                 U ___ratelimit",
++    "                 U __check_object_size",
++    "                 U __clear_pages_unrolled",
++    "                 U __const_udelay",
++    "                 U __default_kernel_pte_mask",
++    "                 U __dma_sync_single_for_cpu",
++    "                 U __dma_sync_single_for_device",
++    "                 U __fentry__",
++    "                 U __flush_workqueue",
++    "                 U __folio_put",
++    "                 U __fortify_panic",
++    "                 U __free_pages",
++    "                 U __init_swait_queue_head",
++    "                 U __init_waitqueue_head",
++    "                 U __kmalloc_cache_noprof",
++    "                 U __kmalloc_noprof",
++    "                 U __kvmalloc_node_noprof",
++    "                 U __list_add_valid_or_report",
++    "                 U __list_del_entry_valid_or_report",
++    "                 U __module_get",
++    "                 U __pci_register_driver",
++    "                 U __pm_runtime_resume",
++    "                 U __preempt_count",
++    "                 U __put_task_struct_rcu_cb",
++    "                 U __ref_stack_chk_guard",
++    "                 U __stack_chk_fail",
++    "                 U __trace_set_current_state",
++    "                 U __tracepoint_sched_set_state_tp",
++    "                 U __ubsan_handle_out_of_bounds",
++    "                 U __ubsan_handle_shift_out_of_bounds",
++    "                 U __udelay",
++    "                 U __usecs_to_jiffies",
++    "                 U __wake_up",
++    "                 U __x86_indirect_thunk_r11",
++    "                 U __x86_indirect_thunk_r13",
++    "                 U __x86_indirect_thunk_rax",
++    "                 U __x86_indirect_thunk_rcx",
++    "                 U __x86_return_thunk",
++    "                 U _copy_from_user",
++    "                 U _copy_to_user",
++    "                 U _ctype",
++    "                 U _dev_err",
++    "                 U _dev_info",
++    "                 U _dev_warn",
++    "                 U _printk",
++    "                 U _raw_spin_lock_irqsave",
++    "                 U _raw_spin_unlock_irqrestore",
++    "                 U _totalram_pages",
++    "                 U acpi_check_dsm",
++    "                 U acpi_evaluate_dsm",
+     "                 U acpi_evaluate_object",
+-    "                 U alloc_pages",
+-    "                 U alloc_workqueue",
++    "                 U alloc_pages_noprof",
++    "                 U alloc_workqueue_noprof",
+     "                 U boot_cpu_data",
+     "                 U cachemode2protval",
++    "                 U call_rcu",
+     "                 U cancel_delayed_work_sync",
+     "                 U capable",
+-    "                 U __check_object_size",
+-    "                 U clear_page_erms",
+-    "                 U clear_page_orig",
+-    "                 U clear_page_rep",
+     "                 U complete",
+-    "                 U __cond_resched",
+-    "                 U __const_udelay",
+-    "                 U _copy_from_user",
+-    "                 U _copy_to_user",
++    "                 U const_current_task",
+     "                 U cpu_number",
+-    "                 U _ctype",
+-    "                 U current_task",
+     "                 U current_work",
+-    "                 U __default_kernel_pte_mask",
+     "                 U delayed_work_timer_fn",
+     "                 U destroy_workqueue",
+-    "                 U _dev_err",
+-    "                 U _dev_info",
+-    "                 U devmap_managed_key",
+-    "                 U _dev_warn",
+     "                 U disable_irq",
+     "                 U dma_alloc_attrs",
+     "                 U dma_buf_export",
+@@ -71,57 +111,44 @@
+     "                 U dma_map_resource",
+     "                 U dma_set_coherent_mask",
+     "                 U dma_set_mask",
+-    "                 U dma_sync_single_for_cpu",
+-    "                 U dma_sync_single_for_device",
+     "                 U dma_unmap_page_attrs",
+     "                 U dma_unmap_resource",
+     "                 U enable_irq",
+-    "                 U __fentry__",
+     "                 U fget",
+     "                 U finish_wait",
+-    "                 U flush_workqueue",
+     "                 U fput",
+     "                 U free_irq",
+-    "                 U __free_pages",
+     "                 U free_pages",
+     "                 U get_device",
+     "                 U hrtimer_cancel",
+-    "                 U hrtimer_init",
++    "                 U hrtimer_setup",
+     "                 U hrtimer_start_range_ns",
+     "                 U hwmon_device_register_with_info",
+     "                 U hwmon_device_unregister",
+-    "                 U __init_swait_queue_head",
+-    "                 U init_timer_key",
+     "                 U init_wait_entry",
+-    "                 U __init_waitqueue_head",
+     "                 U is_acpi_device_node",
+     "                 U iterate_fd",
+     "                 U jiffies",
+     "                 U jiffies_to_timespec64",
+-    "                 U jiffies_to_usecs",
+     "                 U kasprintf",
+     "                 U kern_path",
+     "                 U kfree",
+-    "                 U __kmalloc",
+     "                 U kmalloc_caches",
+-    "                 U kmem_cache_alloc_trace",
+     "                 U kstrdup",
+     "                 U kthread_create_on_node",
+     "                 U ktime_get_raw",
+     "                 U ktime_get_real_ts64",
+     "                 U ktime_get_with_offset",
+     "                 U kvfree",
+-    "                 U kvmalloc_node",
+     "                 U lookup_address",
+     "                 U memcpy",
+     "                 U memset",
+     "                 U misc_deregister",
+     "                 U misc_register",
+     "                 U mod_timer",
+-    "                 U __module_get",
+     "                 U module_put",
+     "                 U msleep",
+-    "                 U __mutex_init",
++    "                 U mutex_init_generic",
+     "                 U mutex_lock",
+     "                 U mutex_lock_interruptible",
+     "                 U mutex_trylock",
+@@ -132,9 +159,10 @@
+     "                 U param_ops_bool",
+     "                 U param_ops_charp",
+     "                 U param_ops_int",
++    "                 U param_ops_string",
+     "                 U param_ops_uint",
+     "                 U path_put",
+-    "                 U pci_alloc_irq_vectors_affinity",
++    "                 U pci_alloc_irq_vectors",
+     "                 U pci_assign_unassigned_bus_resources",
+     "                 U pci_clear_master",
+     "                 U pci_dev_get",
+@@ -152,8 +180,8 @@
+     "                 U pci_msix_vec_count",
+     "                 U pci_read_config_dword",
+     "                 U pci_read_config_word",
++    "                 U pci_rebar_bytes_to_size",
+     "                 U pci_rebar_get_possible_sizes",
+-    "                 U __pci_register_driver",
+     "                 U pci_release_region",
+     "                 U pci_release_resource",
+     "                 U pci_request_region",
+@@ -165,26 +193,19 @@
+     "                 U pci_unregister_driver",
+     "                 U pci_write_config_dword",
+     "                 U pci_write_config_word",
++    "                 U pcie_capability_read_dword",
+     "                 U pgprot_writecombine",
+     "                 U phys_base",
+     "                 U pin_user_pages_fast",
+-    "                 U __pm_runtime_resume",
+-    "                 U __preempt_count",
+     "                 U prepare_to_wait_event",
+-    "                 U _printk",
+     "                 U proc_create_single_data",
+     "                 U proc_mkdir",
+     "                 U proc_remove",
+     "                 U put_device",
+-    "                 U put_devmap_managed_page",
+-    "                 U __put_page",
+-    "                 U __put_task_struct",
+     "                 U pv_ops",
+     "                 U queue_delayed_work_on",
+     "                 U queue_work_on",
+-    "                 U ___ratelimit",
+-    "                 U _raw_spin_lock_irqsave",
+-    "                 U _raw_spin_unlock_irqrestore",
++    "                 U random_kmalloc_seed",
+     "                 U refcount_warn_saturate",
+     "                 U release_firmware",
+     "                 U remap_pfn_range",
+@@ -193,45 +214,38 @@
+     "                 U schedule",
+     "                 U schedule_timeout",
+     "                 U seq_printf",
+-    "                 U seq_puts",
++    "                 U seq_write",
+     "                 U set_memory_uc",
+     "                 U set_memory_wb",
+     "                 U sg_alloc_table",
+     "                 U sg_free_table",
+     "                 U sme_me_mask",
+     "                 U snprintf",
+-    "                 U __stack_chk_fail",
+     "                 U strcasecmp",
+     "                 U strchr",
+     "                 U strcmp",
++    "                 U strlen",
+     "                 U strncmp",
++    "                 U strnlen",
+     "                 U synchronize_irq",
+     "                 U sysfs_emit",
+-    "                 U system_wq",
++    "                 U system_percpu_wq",
+     "                 U timer_delete_sync",
+-    "                 U _totalram_pages",
++    "                 U timer_init_key",
+     "                 U try_module_get",
+-    "                 U __ubsan_handle_load_invalid_value",
+-    "                 U __ubsan_handle_out_of_bounds",
+-    "                 U __ubsan_handle_shift_out_of_bounds",
+-    "                 U __udelay",
+     "                 U unpin_user_pages",
+     "                 U unpin_user_pages_dirty_lock",
+-    "                 U __usecs_to_jiffies",
+     "                 U usleep_range_state",
+-    "                 U vmap",
+-    "                 U vmemmap_base",
++    "                 U validate_usercopy_range",
++    "                 U video_is_primary_device",
+     "                 U vm_get_page_prot",
+     "                 U vm_insert_page",
++    "                 U vmap",
++    "                 U vmemmap_base",
+     "                 U vunmap",
+     "                 U wait_for_completion",
+     "                 U wait_for_completion_timeout",
+-    "                 U __wake_up",
+-    "                 U wake_up_process",
+-    "                 U __x86_indirect_thunk_r11",
+-    "                 U __x86_indirect_thunk_r14",
+-    "                 U __x86_indirect_thunk_rax",
+-    "                 U __x86_return_thunk"
++    "                 U wake_up_process"
+   ],
+   "module_checks_run": true,
+   "scope": "Static codegen/export checks for the current diagnostic module only. Per-function stack accounting is not a full call-chain proof; this does not prove GPU initialization, CUDA, hardware ownership or parity."
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 23abf96..69f583e 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -1225,6 +1225,28 @@ impl LiveEngine {
+         }
+     }
+ 
++    /// hwtest 16 follow-up (stock GM107 mmiotrace): one zeroed VRAM page-table
++    /// page for the UVM Maxwell tree (`uvm_node.rs`): the root PDE table and its
++    /// small PTs live in VRAM like the stock CUDA directory at 0x210000, so the
++    /// instance-block PDB gets aperture 0 and `note_pt_walk` reads the walk through
++    /// PRAMIN. The bump allocator never frees, same as `uvm_create_vas`.
++    #[inline(never)]
++    pub fn uvm_tree_alloc_page(&mut self, bytes: u64) -> Option<u64> {
++        let page = self.alloc_vram(bytes, 0x1000)?;
++        self.pramin_zero(page, bytes);
++        self.flush_bus();
++        Some(page)
++    }
++
++    /// hwtest 16 follow-up: write one page-table word of the UVM Maxwell tree
++    /// (a GF100 dual PDE entry or a v1 PTE) into its VRAM page. The bus flush keeps
++    /// the window writes ordered like `uvm_map_range` does.
++    #[inline]
++    pub fn uvm_tree_write64(&mut self, phys: u64, val: u64) {
++        self.pramin_write64(phys, val);
++        self.flush_bus();
++    }
++
+     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
+     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
+     #[inline(never)]
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 8d88cfa..4be46cf 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -1008,6 +1008,65 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
+     None
+ }
+ 
++/// hwtest 16 follow-up (stock GM107 mmiotrace): the UVM Maxwell tree helpers
++/// (`uvm_node.rs`): arch gate, the hardware big-page shift, and the VRAM page-table
++/// pages + PRAMIN writes of the 2-level GF100 tree.
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_is_maxwell(gpu_id: u32) -> bool {
++    unsafe {
++        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
++            Some(engine) => engine.arch_mode.is_maxwell(),
++            None => false,
++        }
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_is_maxwell(_gpu_id: u32) -> bool {
++    false
++}
++
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_big_page_shift(gpu_id: u32) -> u8 {
++    unsafe {
++        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
++            Some(engine) => engine.maxwell_big_page_shift(),
++            None => 17,
++        }
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_big_page_shift(_gpu_id: u32) -> u8 {
++    17
++}
++
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_tree_alloc_page(gpu_id: u32, bytes: u64) -> Option<u64> {
++    unsafe {
++        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
++            .by_gpu_mut(gpu_id)?
++            .uvm_tree_alloc_page(bytes)
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option<u64> {
++    None
++}
++
++#[cfg(not(nv_rs_edu_guest))]
++pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
++    unsafe {
++        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
++            .by_gpu_mut(gpu_id)?
++            .uvm_tree_write64(phys, val)
++    }
++}
++
++#[cfg(nv_rs_edu_guest)]
++pub(crate) unsafe fn uvm_hw_tree_write64(_gpu_id: u32, _phys: u64, _val: u64) {}
++
+ #[cfg(not(nv_rs_edu_guest))]
+ pub(crate) unsafe fn uvm_hw_map_range(
+     gpu_id: u32,
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index c5a8ed6..400f84f 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -9,6 +9,9 @@ use nv_rs_abi::NvStatus;
+ use nv_rs_core::uvm::gpu_ops::Unavailable;
+ use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+ use nv_rs_core::uvm::mmu_v2;
++// hwtest 16 follow-up: the Maxwell (GM10x) form of the tree uses the MMU v1
++// GF100 encoders (same module `rmapi_engine.rs`'s `uvm_map_range` walks).
++use nv_rs_core::gpu::legacy_hal::mmu_v1;
+ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
+ use nv_rs_core::uvm::status;
+ use nv_rs_core::uvm::va_space::{
+@@ -78,6 +81,12 @@ struct SysmemPageTree {
+     dev: *mut c_void,
+     root_phys: u64,
+     pages: KernelVec<PtPage>,
++    /// hwtest 16 follow-up (stock GM107 mmiotrace): the CUDA VA space of a GM10x
++    /// device is a Maxwell MMU v1 tree — 2-level GF100 (root dual-PDE table + small
++    /// PTs), pages in VRAM read and written through PRAMIN, not a host-pointer
++    /// sysmem tree. `big_shift` is the hardware big-page shift from `mmu_ctl`.
++    maxwell: bool,
++    big_shift: u8,
+     /// Last child found under a parent of each level. A hint only: `find_child`
+     /// re-checks index, parent and slot, so a stale entry (after `clear_and_free`)
+     /// just misses. Without it every PTE write scanned the whole page list four
+@@ -97,23 +106,36 @@ impl SysmemPageTree {
+             dev: ptr::null_mut(),
+             root_phys: 0,
+             pages: KernelVec::new(),
++            maxwell: false,
++            big_shift: 17,
+             last_child: core::cell::Cell::new([0; 5]),
+         }
+     }
+ 
++    fn push_page(
++        &mut self,
++        phys: u64,
++        cpu: *mut c_void,
++        parent: u32,
++        slot: u16,
++        level: u8,
++    ) -> Option<usize> {
++        self.pages.push(PtPage {
++            phys,
++            cpu,
++            parent,
++            slot,
++            _level: level,
++        })
++    }
++
+     fn alloc_page(&mut self, parent: u32, slot: u16, level: u8) -> Option<usize> {
+         let mut phys = 0u64;
+         let mut cpu: *mut c_void = ptr::null_mut();
+         if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+             return None;
+         }
+-        let Some(idx) = self.pages.push(PtPage {
+-            phys,
+-            cpu,
+-            parent,
+-            slot,
+-            _level: level,
+-        }) else {
++        let Some(idx) = self.push_page(phys, cpu, parent, slot, level) else {
+             unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+             return None;
+         };
+@@ -125,7 +147,20 @@ impl SysmemPageTree {
+             return true;
+         }
+         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
+-        if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
++        self.maxwell = unsafe { rmapi_node::uvm_hw_is_maxwell(gpu_id) };
++        self.big_shift = unsafe { rmapi_node::uvm_hw_big_page_shift(gpu_id) };
++        // hwtest 16 follow-up: the Maxwell root is a 16 KiB VRAM dual-PDE table
++        // (2048 entries; VA < 256 GiB at 128 KiB big pages), like the stock CUDA
++        // directory at 0x210000.
++        let root = if self.maxwell {
++            match unsafe { rmapi_node::uvm_hw_tree_alloc_page(gpu_id, 0x4000) } {
++                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0)
++                None => None
++            }
++        } else {
++            self.alloc_page(u32::MAX, 0, 0)
++        };
++        if let Some(root) = root {
+             self.token = token;
+             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+             self.gpu_id = gpu_id;
+@@ -143,6 +178,8 @@ impl SysmemPageTree {
+ 
+     fn destroy(&mut self) {
+         let dev = self.dev;
++        // hwtest 16 follow-up: Maxwell tree pages are VRAM (null cpu) and stay
++        // allocated in the bump allocator, same as `uvm_create_vas` tables.
+         for page in self.pages.iter() {
+             if !page.cpu.is_null() {
+                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+@@ -190,14 +227,40 @@ impl SysmemPageTree {
+         if let Some(i) = self.find_child(parent, slot) {
+             return Some(i);
+         }
+-        let child = self.alloc_page(parent as u32, slot, level)?;
++        // hwtest 16 follow-up: on Maxwell a child is a small PT in VRAM, sized
++        // from the hardware big-page shift (256 KiB at 128 KiB big pages).
++        let child = if self.maxwell {
++            match unsafe {
++                rmapi_node::uvm_hw_tree_alloc_page(self.gpu_id, mmu_v1::small_pt_bytes(self.big_shift))
++            } {
++                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)
++                None => return None
++            }
++        } else {
++            self.alloc_page(parent as u32, slot, level)?
++        };
+         let mut last = self.last_child.get();
+         last[usize::from(level.saturating_sub(1)).min(4)] = child as u32;
+         self.last_child.set(last);
+         let slice = self.pages.as_slice();
+         let child_phys = slice[child].phys;
+         let parent_cpu = slice[parent].cpu;
+-        if level == 4 {
++        if self.maxwell {
++            // GF100 dual PDE entry: the small half points at the PT (VRAM);
++            // the big half stays empty (all mappings are 4 KiB PTEs).
++            let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
++                aperture_big: mmu_v1::PdeAperture::Invalid,
++                size: mmu_v1::PdeSize::Full,
++                addr_big: 0,
++                vol_big: false,
++                aperture_small: mmu_v1::PdeAperture::VideoMemory,
++                vol_small: false,
++                addr_small: child_phys,
++            });
++            unsafe {
++                rmapi_node::uvm_hw_tree_write64(self.gpu_id, slice[parent].phys + u64::from(slot) * 8, pde)
++            };
++        } else if level == 4 {
+             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
+             // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
+             // previously lived in this slot.
+@@ -249,6 +312,25 @@ impl SysmemPageTree {
+         if !self.active {
+             return false;
+         }
++        // hwtest 16 follow-up: Maxwell = 2-level walk; the PDE entry is created
++        // on demand and the PTE lands in the small PT (v1 layout, 8 bytes).
++        if self.maxwell {
++            let Some(walk) = mmu_v1::walk_va(va, self.big_shift).ok() else {
++                return false;
++            };
++            let Some(pt) = self.find_or_alloc_child(0, walk.pde_index as u16, 1) else {
++                return false;
++            };
++            let pt_phys = self.pages.as_slice()[pt].phys;
++            unsafe {
++                rmapi_node::uvm_hw_tree_write64(
++                    self.gpu_id,
++                    pt_phys + u64::from(walk.small_pte_index) * 8,
++                    pte,
++                )
++            };
++            return true;
++        }
+         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
+         let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+             return false;
+@@ -278,10 +360,7 @@ impl SysmemPageTree {
+         cached: bool,
+         kind: u64,
+     ) -> bool {
+-        self.write_pte_4k(
+-            va,
+-            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind),
+-        )
++        self.write_pte_4k(va, self.pte_4k(phys, is_video, prot, cached, kind))
+     }
+ 
+     fn map_page_4k(
+@@ -295,14 +374,80 @@ impl SysmemPageTree {
+         self.map_page_4k_kind(va, phys, is_video, prot, cached, mmu_v2::PTE_KIND_PITCH)
+     }
+ 
++    /// hwtest 16 follow-up: the 4 KiB PTE word in the tree's MMU format — the
++    /// v1 GF100 layout on Maxwell (`mmu_v1::encode_pte`, aperture from the
++    /// mapping), the v2 layout otherwise.
++    fn pte_4k(&self, phys: u64, is_video: bool, prot: Protection, cached: bool, kind: u64) -> u64 {
++        if self.maxwell {
++            mmu_v1::encode_pte(mmu_v1::PteParams {
++                valid: true,
++                privilege: false,
++                read_only: matches!(prot, Protection::ReadOnly),
++                encrypted: false,
++                phys_addr: phys,
++                peer_id: 0,
++                volatile: !cached,
++                aperture: if is_video {
++                    mmu_v1::PteAperture::VideoMemory
++                } else {
++                    mmu_v1::PteAperture::SysMemCoh
++                },
++                lock: false,
++                kind: kind as u8,
++                comptagline: 0,
++                read_disable: false,
++                write_disable: matches!(prot, Protection::ReadOnly),
++            })
++        } else {
++            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind)
++        }
++    }
++
+     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
+-        self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
++        // hwtest 16 follow-up: the SMSKED message PTE in the v1 layout on Maxwell.
++        let pte = if self.maxwell {
++            mmu_v1::encode_pte(mmu_v1::PteParams {
++                valid: true,
++                privilege: false,
++                read_only: false,
++                encrypted: false,
++                phys_addr: 0,
++                peer_id: 0,
++                volatile: false,
++                aperture: mmu_v1::PteAperture::SysMemCoh,
++                lock: false,
++                kind: mmu_v1::NV_MMU_PTE_KIND_SMSKED_MESSAGE,
++                comptagline: 0,
++                read_disable: false,
++                write_disable: false,
++            })
++        } else {
++            mmu_v2::make_sked_reflected_pte()
++        };
++        self.write_pte_4k(va, pte)
+     }
+ 
+     fn unmap_page_4k(&self, va: u64) {
+         if !self.active {
+             return;
+         }
++        // hwtest 16 follow-up: Maxwell = clear the v1 PTE in the small PT.
++        if self.maxwell {
++            let Some(walk) = mmu_v1::walk_va(va, self.big_shift).ok() else {
++                return;
++            };
++            if let Some(pt) = self.find_child(0, walk.pde_index as u16) {
++                let pt_phys = self.pages.as_slice()[pt].phys;
++                unsafe {
++                    rmapi_node::uvm_hw_tree_write64(
++                        self.gpu_id,
++                        pt_phys + u64::from(walk.small_pte_index) * 8,
++                        0,
++                    )
++                };
++            }
++            return;
++        }
+         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
+         if let Some(p2) = self.find_child(0, i3) {
+             if let Some(p1) = self.find_child(p2, i2) {
+@@ -320,6 +465,16 @@ impl SysmemPageTree {
+         if !self.active {
+             return;
+         }
++        // hwtest 16 follow-up: the 2 MiB fast path below reads the MMU v2 tree
++        // structure; Maxwell has no 2 MiB PDE0 slots, so clear page by page.
++        if self.maxwell {
++            let mut cur = 0u64;
++            while cur < length {
++                self.unmap_page_4k(base + cur);
++                cur += PAGE_4K;
++            }
++            return;
++        }
+         let slice = self.pages.as_slice();
+         let mut cur = 0u64;
+         while cur < length {
+@@ -688,7 +843,23 @@ impl Backend for KernelUvmBackend {
+         }
+         let client = (gpu_va_space >> 32) as u32;
+         let handle = gpu_va_space as u32;
+-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
++        // hwtest 16 follow-up: the Maxwell tree root is a VRAM PDE table (stock
++        // CUDA directory 0x210000): commit it with the vidmem aperture and 2048
++        // PDE entries, so the instance-block PDB gets aperture 0 and the 40-bit
++        // limit from `VaSpace`.
++        Ok(if tree.maxwell {
++            unsafe {
++                rmapi_node::set_vaspace_page_directory_full(
++                    client,
++                    handle,
++                    Some(tree.root_phys),
++                    2048,
++                    false,
++                )
++            }
++        } else {
++            unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) }
++        })
+     }
+ 
+     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+@@ -779,7 +950,9 @@ impl Backend for KernelUvmBackend {
+         let mut cur = 0u64;
+         while cur < length {
+             let va = base + cur;
+-            if is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
++            // hwtest 16 follow-up: Maxwell has no 2 MiB pages; the 4 KiB path
++            // below covers the span as 512 v1 PTEs.
++            if !tree.maxwell && is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
+                 let phys = token_or_vram + offset + cur;
+                 if (phys & (PAGE_2M - 1)) == 0 {
+                     let pte = if is_peer_vram {
+@@ -1431,7 +1604,9 @@ impl FaultPageMapper for ManagedFaultMapper {
+                 // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
+                 // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
+                 // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
+-                if let Some(aligned_va) = aligned_va_opt {
++                // hwtest 16 follow-up: Maxwell has no 2 MiB pages, so the filter
++                // sends it down the 4 KiB path below.
++                if let Some(aligned_va) = aligned_va_opt.filter(|_| !tree.maxwell) {
+                     let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
+                     let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
+                     if !base_cpu.is_null() {
+diff --git a/src/nvidia/src/rmapi/channel.rs b/src/nvidia/src/rmapi/channel.rs
+index 893787f..bdb5601 100644
+--- a/src/nvidia/src/rmapi/channel.rs
++++ b/src/nvidia/src/rmapi/channel.rs
+@@ -1816,7 +1816,11 @@ impl<A: RmAlloc> Table<A> {
+     ) -> NvStatus {
+         let gpu = physical.gpu;
+         let instance = physical.instance;
+-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
++        let base = PdbWords::new(
++            &physical.directory,
++            physical.space.space.fault_capable,
++            physical.space.space.maxwell,
++        );
+         // `_nv019335rm` -> `_nv040832rm`.
+         let result = engine.instance_begin(gpu, instance, Phase::Directory);
+         if result != status::OK {
+@@ -1843,12 +1847,18 @@ impl<A: RmAlloc> Table<A> {
+                 share.client == physical.client && share.group == group.handle && share.veid == veid
+             })?;
+             let space = resolver.space(physical.client, share.space).ok()?;
+-            Some(PdbWords::new(&space.directory?, space.space.fault_capable))
++            Some(PdbWords::new(
++                &space.directory?,
++                space.space.fault_capable,
++                space.space.maxwell,
++            ))
+         };
+         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
+             apply(engine, gpu, instance, op)
+         });
+-        if result == status::OK {
++        if result == status::OK && !physical.space.space.maxwell {
++            // hwtest 16 follow-up: Maxwell RAMIN has no subcontext PDB words
++            // (stock GM107 writes none; the kernel side gates them too).
+             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
+         }
+         engine.instance_end(gpu, instance, Phase::Directory);
+diff --git a/src/nvidia/src/rmapi/channel_image.rs b/src/nvidia/src/rmapi/channel_image.rs
+index 025a148..53a2e42 100644
+--- a/src/nvidia/src/rmapi/channel_image.rs
++++ b/src/nvidia/src/rmapi/channel_image.rs
+@@ -61,17 +61,25 @@ pub struct PdbWords {
+ }
+ 
+ impl PdbWords {
+-    /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big pages;
+-    /// the fault-replay bits when the space takes replayable faults. A directory in
+-    /// system memory is taken as coherent and volatile (the original derives both from
+-    /// the descriptor; only the video memory case was observed).
+-    pub fn new(directory: &PageDir, fault_replay: bool) -> Self {
+-        let mut lo = (directory.address as u32 & !0xfff) | PDB_VER2 | PDB_BIG_PAGE_64K;
++    /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big
++    /// pages; the fault-replay bits when the space takes replayable faults. A directory
++    /// in system memory is taken as coherent and volatile (the original derives both
++    /// from the descriptor; only the video memory case was observed).
++    ///
++    /// `maxwell` (GM10x, MMU v1 — hwtest 16 follow-up, stock 580 GM107 mmiotrace):
++    /// the word carries only the address and the aperture — no VER2/64K bits, and no
++    /// fault-replay bits either (replayable faults are a GV100 feature; the stock
++    /// CUDA channels write `+0x200 = 0x00210000`, `+0x204 = 0`).
++    pub fn new(directory: &PageDir, fault_replay: bool, maxwell: bool) -> Self {
++        let mut lo = (directory.address as u32) & !0xfff;
+         if directory.sysmem {
+             lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
+         }
+-        if fault_replay {
+-            lo |= PDB_FAULT_REPLAY_TEX | PDB_FAULT_REPLAY_GCC;
++        if !maxwell {
++            lo |= PDB_VER2 | PDB_BIG_PAGE_64K;
++            if fault_replay {
++                lo |= PDB_FAULT_REPLAY_TEX | PDB_FAULT_REPLAY_GCC;
++            }
+         }
+         Self {
+             lo,
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 391ce45..cdbbf9e 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -2727,6 +2727,11 @@ impl GpuFacts {
+         let [architecture, implementation, _] = self.arch();
+         (architecture, implementation) == (0x140, 0)
+     }
++    /// A Maxwell GM10x GPU: MMU v1 with a 40-bit address space (hwtest 16
++    /// follow-up: the CUDA VA space and instance-block PDB words follow this).
++    pub fn is_gm10x(&self) -> bool {
++        self.arch()[0] == 0x110
++    }
+     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100).
+     pub fn is_pre_gsp(&self) -> bool {
+         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
+@@ -4068,11 +4073,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+         {
+             return status::NOT_SUPPORTED;
+         }
+-        let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
++        // hwtest 16 follow-up (stock 580 GM107 mmiotrace): a GM10x device gets
++        // the MMU v1 space — 40-bit limit and Maxwell PDB words.
++        let maxwell = self
++            .gpus
++            .facts_mut(device.gpu_id)
++            .is_some_and(|facts| facts.is_gm10x());
++        let default =
++            (device.va_mode != 2 && device.va_plain).then_some(VaSpace::device_default(maxwell));
+         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
+             return status::NOT_SUPPORTED;
+         }
+-        let space = match vaspace::construct(params, device.va_mode, default.as_ref()) {
++        let space = match vaspace::construct(params, device.va_mode, default.as_ref(), maxwell) {
+             Ok(space) => space,
+             Err(status) => return status,
+         };
+diff --git a/src/nvidia/src/rmapi/vaspace.rs b/src/nvidia/src/rmapi/vaspace.rs
+index 822cd6d..5788820 100644
+--- a/src/nvidia/src/rmapi/vaspace.rs
++++ b/src/nvidia/src/rmapi/vaspace.rs
+@@ -56,6 +56,10 @@ pub const FLAG_NVLINK_ATS_TEST: u32 = 0x4000;
+ 
+ /// Last address of the 49-bit space of the version 2 format.
+ pub const VA_LIMIT_MAX: u64 = (1 << 49) - 1;
++/// Last address of the 40-bit space of Maxwell MMU v1 (GM10x). The stock 580
++/// GM107 mmiotrace shows CUDA channels with `+0x208 = 0xff_ffffffff`
++/// (hwtest 16 follow-up: the instance-block limit word comes from here).
++pub const VA_LIMIT_MAX_40: u64 = (1 << 40) - 1;
+ /// `gvaspaceGetReservedVaspaceBase`: where a space starts when the caller names no base.
+ pub const VA_START_MIN: u64 = 0x10_0000;
+ pub const SMALL_PAGE: u64 = 0x1000;
+@@ -96,6 +100,10 @@ pub struct VaSpace {
+     pub externally_owned: bool,
+     /// Channels of the space run with replayable faults enabled.
+     pub fault_capable: bool,
++    /// Maxwell GM10x (MMU v1): the space is 40-bit and the instance-block PDB
++    /// words carry no VER2/64K or fault-replay bits (stock 580 GM107 mmiotrace:
++    /// `+0x200 = 0x00210000`, `+0x208 = 0xff_ffffffff`).
++    pub maxwell: bool,
+ }
+ 
+ impl VaSpace {
+@@ -106,7 +114,24 @@ impl VaSpace {
+         big_page: BIG_PAGE_64K,
+         externally_owned: false,
+         fault_capable: false,
++        maxwell: false,
+     };
++    /// [`DEVICE_DEFAULT`] of a device on a chip whose MMU is version 1 with a
++    /// 40-bit address space (GM10x).
++    pub const fn device_default(maxwell: bool) -> Self {
++        Self {
++            start: VA_START_MIN,
++            limit: if maxwell {
++                VA_LIMIT_MAX_40
++            } else {
++                VA_LIMIT_MAX
++            },
++            big_page: BIG_PAGE_64K,
++            externally_owned: false,
++            fault_capable: false,
++            maxwell,
++        }
++    }
+     pub const fn size(&self) -> u64 {
+         self.limit - self.start + 1
+     }
+@@ -129,12 +154,15 @@ fn flags_refused(flags: u32) -> bool {
+ }
+ 
+ /// The VaSpaceApi constructor for a caller without kernel privilege. `device_mode` is the
+-/// VA mode of the device above the object and `device_default` its default space. On
+-/// success `vaBase` and `vaSize` of the block are rewritten; nothing else is.
++/// VA mode of the device above the object and `device_default` its default space. `maxwell`
++/// marks a GM10x device (MMU v1): a zero limit becomes the 40-bit maximum and a
++/// larger requested limit is refused. On success `vaBase` and `vaSize` of the block are
++/// rewritten; nothing else is.
+ pub fn construct(
+     params: &mut [u8],
+     device_mode: u32,
+     device_default: Option<&VaSpace>,
++    maxwell: bool,
+ ) -> Result<Constructed, NvStatus> {
+     if params.len() < PARAMS_BYTES {
+         return Err(status::INVALID_ARGUMENT);
+@@ -171,10 +199,15 @@ pub fn construct(
+             if flags & FLAG_MIRRORED != 0 {
+                 return Err(status::ILLEGAL_ACTION);
+             }
+-            // A limit of 0 asks for the whole space.
++            // A limit of 0 asks for the whole space (40-bit on a GM10x MMU v1).
++            let whole = if maxwell {
++                VA_LIMIT_MAX_40
++            } else {
++                VA_LIMIT_MAX
++            };
+             if limit == 0 {
+-                limit = VA_LIMIT_MAX;
+-            } else if limit > VA_LIMIT_MAX {
++                limit = whole;
++            } else if limit > whole {
+                 return Err(status::INVALID_ARGUMENT);
+             }
+             let start = if base == 0 && flags & FLAG_ALLOW_ZERO_ADDRESS == 0 {
+@@ -191,6 +224,7 @@ pub fn construct(
+                 big_page: if big == 0 { BIG_PAGE_64K } else { big },
+                 externally_owned: flags & FLAG_EXTERNALLY_OWNED != 0,
+                 fault_capable: flags & FLAG_PAGE_FAULTING != 0,
++                maxwell,
+             };
+             (space, Constructed::New(space))
+         }
+@@ -378,14 +412,14 @@ mod tests {
+     fn workload_address_spaces() {
+         // The channel space: externally owned with page faulting, base 0x1000.
+         let mut params = block(0, 0x48, 0, 0x1000);
+-        let Ok(Constructed::New(space)) = construct(&mut params, 2, None) else {
++        let Ok(Constructed::New(space)) = construct(&mut params, 2, None, false) else {
+             panic!("refused");
+         };
+         assert!(space.externally_owned && space.fault_capable);
+         assert_eq!(quad(&params, 8), 0x1_ffff_ffff_f000);
+         // The RM-managed space at 0x5000000.
+         let mut params = block(0, 0, 0, 0x500_0000);
+-        assert!(construct(&mut params, 2, None).is_ok());
++        assert!(construct(&mut params, 2, None, false).is_ok());
+         assert_eq!(quad(&params, 8), 0x1_ffff_fb00_0000);
+         let mut caps = [0xa5u8; VA_CAPS_BYTES];
+         assert_eq!(va_caps(&space, &mut caps), status::OK);
+-- 
+2.56.1
+

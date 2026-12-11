@@ -1,0 +1,159 @@
+From 803af47b219bb4f106e3fe1ead00155d41d316ae Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 06:38:28 -0600
+Subject: [PATCH 55/74] tools: run nvidia_rs on the host (no VM) and expose it
+ to containers
+
+load-host.sh DIE...: each M10 die is warmed by stock on its own (bind, nvidia-smi, unbind),
+then the stock stack is unloaded and nvidia_rs loads with all of them. unload-host.sh DIE
+returns a die to vfio-pci.
+
+nvrs-docker.sh [opts] -- IMAGE CMD: docker run with our misc nodes mapped to /dev/nvidiactl,
+/dev/nvidia-uvm and /dev/nvidiaN, the 580.178 userspace at /nvlib, a /sys/module/nvidia
+initstate shim (libcuda checks it; our module is nvidia_rs) and the /dev/char/195:* links
+libcuda stats before it opens the nodes. No privileges needed. nvrs-ns.sh does the same for a
+host command in a private mount namespace.
+
+the test host, 4 dies, unprivileged Ubuntu CUDA container: cuprobe PASS on every die, llama-bench
+Qwen3.6-35B-A3B Q4_K_XL layer split pp512 25.40 / tg128 3.09 t/s (same as in the VM).
+---
+ tools/host/load-host.sh   | 43 +++++++++++++++++++++++++++++++++++++++
+ tools/host/nvrs-docker.sh | 25 +++++++++++++++++++++++
+ tools/host/nvrs-ns.sh     | 26 +++++++++++++++++++++++
+ tools/host/unload-host.sh |  9 ++++++++
+ 4 files changed, 103 insertions(+)
+ create mode 100755 tools/host/load-host.sh
+ create mode 100755 tools/host/nvrs-docker.sh
+ create mode 100755 tools/host/nvrs-ns.sh
+ create mode 100755 tools/host/unload-host.sh
+
+diff --git a/tools/host/load-host.sh b/tools/host/load-host.sh
+new file mode 100755
+index 0000000..7ace067
+--- /dev/null
++++ b/tools/host/load-host.sh
+@@ -0,0 +1,43 @@
++#!/bin/bash
++# Host-native bring-up of several M10 dies under nvidia_rs. Each die is warmed by stock ON ITS
++# OWN (bind -> nvidia-smi -> unbind), since the stock oops was only ever seen with several dies
++# opened together; then the stock stack is unloaded and nvidia_rs loads with all of them.
++# Usage: tools/host/load-host.sh DIE...   Undo: tools/host/unload-host.sh DIE (per die).
++set -u
++REPO=$(cd "$(dirname "$0")/../.." && pwd)
++KO=$REPO/kernel-open/nvidia_rs.ko
++say() { echo "HN $*"; }
++pgrep -x qemu-system-x86 >/dev/null && { say "ABORT qemu running"; exit 1; }
++grep -q "^nvidia_rs " /proc/modules && { say "ABORT nvidia_rs already loaded"; exit 1; }
++[ "$(modinfo -F vermagic $KO | cut -d" " -f1)" = "$(uname -r)" ] || { say "ABORT vermagic"; exit 1; }
++systemctl stop nvidia-persistenced 2>/dev/null
++LIST=""
++for DIE in "$@"; do
++  BDF=0000:$DIE:00.0; DEV=/sys/bus/pci/devices/$BDF
++  drv=$(basename "$(readlink $DEV/driver)" 2>/dev/null)
++  [ -n "$drv" ] && echo $BDF > /sys/bus/pci/drivers/$drv/unbind
++  echo nvidia > $DEV/driver_override
++  # Stock refuses to load with no free GPU, so it is loaded once the first die is released.
++  if ! grep -q "^nvidia " /proc/modules; then
++    modprobe nvidia || { say "ABORT modprobe nvidia"; exit 1; }
++  fi
++  [ "$(basename "$(readlink $DEV/driver)" 2>/dev/null)" = nvidia ] || echo $BDF > /sys/bus/pci/drivers/nvidia/bind     || { say "ABORT stock bind $BDF"; exit 1; }
++  out=$(timeout 90 nvidia-smi -L 2>&1); rc=$?
++  echo "$out"
++  [ $rc = 0 ] && echo "$out" | grep -q "Tesla M10" || { say "ABORT stock warm $BDF rc=$rc"; exit 1; }
++  echo $BDF > /sys/bus/pci/drivers/nvidia/unbind
++  echo nvidia_rs > $DEV/driver_override
++  say "warmed $BDF (was $drv)"
++  LIST="${LIST:+$LIST,}$BDF"
++done
++for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
++  grep -q "^$m " /proc/modules || continue
++  i=0; until rmmod $m 2>/dev/null; do i=$((i+1)); [ $i -ge 20 ] && { say "ABORT rmmod $m"; exit 1; }; sleep 1; done
++done
++say "stock unloaded"
++N0=$(dmesg | wc -l)
++if insmod $KO pci_target=$LIST runtime_engines=1; then say "INSMOD_OK $LIST"; else say "INSMOD_FAIL"; dmesg | tail -n +$((N0 + 1)) | tail -40; exit 1; fi
++sleep 2
++ls /dev/nvidia-rs-*
++for DIE in "$@"; do say "0000:$DIE:00.0 driver=$(basename "$(readlink /sys/bus/pci/devices/0000:$DIE:00.0/driver)")"; done
++dmesg | tail -n +$((N0 + 1)) | grep -v "bringup note" | grep -i "nvidia_rs\|error\|fail" | tail -12
+diff --git a/tools/host/nvrs-docker.sh b/tools/host/nvrs-docker.sh
+new file mode 100755
+index 0000000..2d4989d
+--- /dev/null
++++ b/tools/host/nvrs-docker.sh
+@@ -0,0 +1,25 @@
++#!/bin/bash
++# docker run with every die nvidia_rs owns exposed under the standard NVIDIA names.
++# Usage: nvrs-docker.sh [docker run options...] IMAGE [CMD...]
++# Adds: /dev/nvidiactl, /dev/nvidia-uvm, /dev/nvidiaN (our misc nodes), our 580.178 userspace
++# at /nvlib (LD_LIBRARY_PATH), the /sys/module/nvidia shim (libcuda checks initstate), and an
++# entrypoint that creates the /dev/char/195:* links libcuda looks for. Test containers are
++# capped (--memory, --oom-score-adj) by the caller.
++REPO=$(cd "$(dirname "$0")/../.." && pwd)
++T=$REPO/target
++SH=$T/ctr-shim
++mkdir -p $SH/sys/nvidia $SH/sys/nvidia_uvm
++echo live > $SH/sys/nvidia/initstate; echo live > $SH/sys/nvidia_uvm/initstate
++args=(--device /dev/nvidia-rs-rmapi-ctl:/dev/nvidiactl --device /dev/nvidia-rs-uvm:/dev/nvidia-uvm)
++links="mkdir -p /dev/char && ln -sf ../nvidiactl /dev/char/195:255"
++i=0
++for g in /dev/nvidia-rs-rmapi-gpu*; do
++  args+=(--device $g:/dev/nvidia$i); links="$links && ln -sf ../nvidia$i /dev/char/195:$i"; i=$((i+1))
++done
++args+=(-v $T/nv178/lib:/nvlib:ro -v $SH/sys:/sys/module:ro -e LD_LIBRARY_PATH=/nvlib)
++# Split user options from IMAGE CMD: the first argument not starting with "-" whose previous
++# argument is not an option taking a value is the image. Keep it simple: require "--" before IMAGE.
++opts=(); while [ $# -gt 0 ] && [ "$1" != "--" ]; do opts+=("$1"); shift; done
++[ "${1:-}" = "--" ] || { echo "usage: nvrs-docker.sh [opts...] -- IMAGE CMD..." >&2; exit 2; }
++shift; img=$1; shift
++exec docker run "${args[@]}" "${opts[@]}" --entrypoint sh "$img" -c "$links && exec \"\$@\"" nvrs "$@"
+diff --git a/tools/host/nvrs-ns.sh b/tools/host/nvrs-ns.sh
+new file mode 100755
+index 0000000..2f32c12
+--- /dev/null
++++ b/tools/host/nvrs-ns.sh
+@@ -0,0 +1,26 @@
++#!/bin/bash
++# Run a command in a private mount namespace where the standard NVIDIA paths point at
++# nvidia_rs (/dev/nvidiactl, /dev/nvidia0.., /dev/nvidia-uvm, /proc/driver/nvidia,
++# /sys/module/nvidia*/initstate) and libcuda comes from the matching 580.178 userspace.
++# Same shims as the VFIO guest init. Usage: nvrs-ns.sh CMD ARGS...
++NVRS_LIB=$(cd "$(dirname "$0")/../.." && pwd)/target/nv178/lib; export NVRS_LIB
++exec unshare -m --propagation private bash -c '
++set -e
++T=$(mktemp -d)
++for n in nvidiactl nvidia-uvm; do [ -e /dev/$n ] || touch /dev/$n; done
++mount --bind /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
++mount --bind /dev/nvidia-rs-uvm /dev/nvidia-uvm
++i=0; bdfs=""
++for g in /dev/nvidia-rs-rmapi-gpu*; do
++  [ -e /dev/nvidia$i ] || touch /dev/nvidia$i
++  mount --bind $g /dev/nvidia$i; i=$((i+1))
++done
++mkdir -p $T/proc/nvidia/gpus $T/sys/nvidia $T/sys/nvidia_uvm
++for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do mkdir -p $T/proc/nvidia/gpus/$(basename $d); done
++printf "ModifyDeviceFiles: 0\nDeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\n" > $T/proc/nvidia/params
++echo live > $T/sys/nvidia/initstate; echo live > $T/sys/nvidia_uvm/initstate
++mount --bind $T/proc /proc/driver
++mount --bind $T/sys /sys/module
++export LD_LIBRARY_PATH=$NVRS_LIB:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
++exec "$@"
++' nvrs-ns "$@"
+diff --git a/tools/host/unload-host.sh b/tools/host/unload-host.sh
+new file mode 100755
+index 0000000..abdee64
+--- /dev/null
++++ b/tools/host/unload-host.sh
+@@ -0,0 +1,9 @@
++#!/bin/bash
++# Undo tools/host/load-host.sh: nvidia_rs off, die back on vfio-pci, stock stack back.
++set -u
++DIE=$1; BDF=0000:$DIE:00.0; DEV=/sys/bus/pci/devices/$BDF
++[ -e $DEV/driver ] && echo $BDF > $DEV/driver/unbind
++grep -q "^nvidia_rs " /proc/modules && { rmmod nvidia_rs && echo "HN rmmod nvidia_rs ok" || echo "HN rmmod nvidia_rs FAIL"; }
++echo vfio-pci > $DEV/driver_override
++echo $BDF > /sys/bus/pci/drivers/vfio-pci/bind && echo "HN die back on vfio-pci"
++modprobe nvidia_uvm; modprobe nvidia_drm; echo "HN stock: $(grep -c "^nvidia" /proc/modules) modules"
+-- 
+2.56.1
+

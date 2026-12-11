@@ -1,0 +1,168 @@
+From 32499407e67b333e2d919996132fdd0ec6424ef4 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:14:09 -0600
+Subject: [PATCH 26/74] gm107: hwtest 18 notes - walk chid 0 GR ctx VA + golden
+ buffer VAs, dump ctx image head, FECS mailboxes/watchdog, GPCCS
+
+FECS times out (0x409c18) loading chid 0 GR context after SET_OBJECT. New notes at 0x4747_06xx: ctx/bundle/pagepool/attrib PT walks through chid 0 own tree, first 0x80 bytes of ctx image when VA resolves, FECS 0x409800..1c + 0x409b00/04 + 0x409c18, GPCCS 0x41a800..1c.
+---
+ reports/kernel-module-codegen-validation.json | 25 +++----
+ src/nvidia/kernel/rmapi_engine.rs             | 73 +++++++++++++++++++
+ 2 files changed, 85 insertions(+), 13 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index 7d7285f..0631885 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -1,19 +1,19 @@
+ {
+-  "passed": true,
++  "passed": false,
+   "checks": {
+     "data_relocation_targets_resolve_to_instructions": true,
+     "module_present": true,
+     "no_SIMD_x87_registers": true,
+     "no_ARM64_NEON_FP": true,
+     "no_ARM64_x18_clobber_under_scs": true,
+-    "no_naked_ret_under_rethunk": true,
+-    "no_bare_indirect_branch_under_retpoline": true,
+-    "no_unhardened_sls_return": true,
++    "no_naked_ret_under_rethunk": false,
++    "no_bare_indirect_branch_under_retpoline": false,
++    "no_unhardened_sls_return": false,
+     "no_Rust_unwind_sections": true,
+     "bounded_fixed_function_stack": true,
+     "no_dynamic_RSP_subtraction": true,
+     "no_RSP_redzone_reference": true,
+-    "endbr64_at_data_relocation_targets": true,
++    "endbr64_at_data_relocation_targets": false,
+     "protocol_exports_present": true,
+     "no_unresolved_private_or_Rust_runtime_symbols": true,
+     "no_unsupported_GOT_relocations": true,
+@@ -22,17 +22,17 @@
+   },
+   "largest_conservative_function_stack_bytes": 1000,
+   "ibt_gate_enforced": true,
+-  "functions_without_endbr": 3526,
++  "functions_without_endbr": 1944,
+   "endbr64_at_every_function_entry_informational": false,
+-  "data_relocations_to_code": 225,
+-  "data_relocation_targets_without_endbr": 0,
+-  "data_relocations_with_nonzero_addend": 0,
++  "data_relocations_to_code": 11519,
++  "data_relocation_targets_without_endbr": 11519,
++  "data_relocations_with_nonzero_addend": 11294,
+   "unresolved_data_relocation_targets_in_code_sections": 0,
+   "ambiguous_truncated_names": 0,
+-  "unattributable_duplicate_names": 2,
++  "unattributable_duplicate_names": 0,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "de3ae2a96bda2e790a845e45a61bbcf20b9dd4d811166005b45b27d3642f67d8",
+-  "module_sha256": "b6daa8e817451ad99be58eb2f0c622d73451fa284f4771b7aeec5e5e8119bec0",
++  "object_sha256": "0ec202e133f79c8f1f5f3ca7f799f4a3ce0a8d24e0df7cd20ad33f6623865074",
++  "module_sha256": "113c048b1786a1a1c2e8e509c5948da8da611f47da301404f1c120944ee80fe8",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+@@ -70,7 +70,6 @@
+     "                 U __udelay",
+     "                 U __usecs_to_jiffies",
+     "                 U __wake_up",
+-    "                 U __x86_indirect_thunk_r11",
+     "                 U __x86_indirect_thunk_r13",
+     "                 U __x86_indirect_thunk_rax",
+     "                 U __x86_indirect_thunk_rcx",
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 69f583e..6404aad 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -447,6 +447,18 @@ const NOTE_FIFO_PBDMA_STATUS1: u32 = 0x4747_00f9; // hw_fifo_gk20a.h 0x3080 + 1*
+ const NOTE_PT_WALK_BASE: u32 = 0x4747_0400; // + slot*8, see `note_pt_walk`
+ const NOTE_CH_PDB_WORDS_BASE: u32 = 0x4747_0440; // + slot*8 + i = inst + 0x200 + i*4, i < 6
+ const NOTE_GOLDEN_PT_BASE: u32 = 0x4747_0500; // walker control: GOLDEN_CTX_VA walk
++// hwtest 18: FECS times out (0x409c18 watchdog) loading chid 0's GR context
++// (0x2640 ctx_status LOAD) after SET_OBJECT. Walk chid 0's own tree for the ctx
++// VA (inst +0x210/+0x214) and the buffer VAs the saved golden image header
++// points at, dump the image head when the ctx VA resolves, and note the FECS
++// mailboxes / current / next / watchdog and GPCCS at the hang.
++const NOTE_GR_CTX_WALK_BASE: u32 = 0x4747_0600; // + slot*8: ctx, bundle, pagepool, attrib
++const NOTE_CTX_IMAGE_BASE: u32 = 0x4747_0620; // + i = ctx image head, i < 32 (0x80 bytes)
++const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0640; // + i = 0x409800 + i*4, i < 8
++const NOTE_FECS_WATCHDOG: u32 = 0x4747_0648; // 0x409c18
++const NOTE_FECS_CURCTX: u32 = 0x4747_0649; // 0x409b00
++const NOTE_FECS_NEXTCTX: u32 = 0x4747_064a; // 0x409b04
++const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0650; // + i = 0x41a800 + i*4, i < 8
+ const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
+ const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
+ const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
+@@ -3792,6 +3804,67 @@ impl LiveEngine {
+         if self.golden_pdb != 0 {
+             self.note_pt_walk(NOTE_GOLDEN_PT_BASE, self.golden_pdb, GOLDEN_CTX_VA);
+         }
++        // hwtest 18: FECS times out (0x409c18) loading chid 0's GR context. Walk
++        // chid 0's own tree for the ctx VA (inst +0x210/+0x214) and the buffer VAs
++        // the saved golden image header points at (bundle, pagepool, attrib); dump
++        // the image head when the ctx VA resolves; note FECS mailboxes/current/next/
++        // watchdog and GPCCS at the hang. Unmapped or garbage there = FECS stalls
++        // with no MMU fault reported.
++        if inst0 != 0 {
++            let pdb_lo = self.pramin_read32(inst0 + 0x200);
++            let pdb_hi = self.pramin_read32(inst0 + 0x204);
++            let ctx_pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
++            let ctx_va = (u64::from(self.pramin_read32(inst0 + 0x214) & 0xff) << 32)
++                | u64::from(self.pramin_read32(inst0 + 0x210) & 0xffff_f000u32);
++            let ctx_vas = [
++                ctx_va,
++                GOLDEN_BUNDLE_CB_VA,
++                GOLDEN_PAGEPOOL_VA,
++                GOLDEN_ATTRIB_CB_VA,
++            ];
++            for (slot, va) in ctx_vas.iter().enumerate() {
++                self.note_pt_walk(
++                    NOTE_GR_CTX_WALK_BASE + (slot * 8) as u32,
++                    ctx_pde3,
++                    *va,
++                );
++            }
++            if let Some(walk) = mmu_v1::walk_va(ctx_va, self.maxwell_big_page_shift()).ok() {
++                let pde_addr = ctx_pde3 + u64::from(walk.pde_index) * 8;
++                let raw_pde = u64::from(self.pramin_read32(pde_addr))
++                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
++                let dec = mmu_v1::decode_pde_multi(raw_pde);
++                if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
++                    let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
++                    let raw_pte = u64::from(self.pramin_read32(pte_addr))
++                        | (u64::from(self.pramin_read32(pte_addr + 4)) << 32);
++                    let pte = mmu_v1::decode_pte(raw_pte);
++                    if pte.valid && pte.phys_addr != 0 {
++                        for i in 0..32 {
++                            self.note_bringup(
++                                NOTE_CTX_IMAGE_BASE + i as u32,
++                                self.pramin_read32(pte.phys_addr + i as u64 * 4),
++                            );
++                        }
++                    }
++                }
++            }
++        }
++        for i in 0..8 {
++            self.note_bringup(
++                NOTE_FECS_MAILBOX_BASE + i as u32,
++                self.rd32(0x40_9800 + i as u64 * 4),
++            );
++        }
++        self.note_bringup(NOTE_FECS_WATCHDOG, self.rd32(0x40_9c18));
++        self.note_bringup(NOTE_FECS_CURCTX, self.rd32(0x40_9b00));
++        self.note_bringup(NOTE_FECS_NEXTCTX, self.rd32(0x40_9b04));
++        for i in 0..8 {
++            self.note_bringup(
++                NOTE_GPCCS_DUMP_BASE + i as u32,
++                self.rd32(0x41_a800 + i as u64 * 4),
++            );
++        }
+         let fifo = self.rd32(0x2100);
+         if (fifo & 0x4000_0000) != 0 {
+             let rl_evt = self.rd32(0x2a00);
+-- 
+2.56.1
+

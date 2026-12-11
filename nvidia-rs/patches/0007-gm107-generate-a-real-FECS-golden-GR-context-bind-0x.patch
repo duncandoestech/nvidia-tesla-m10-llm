@@ -1,0 +1,366 @@
+From a971ddadd05a4b9c9d57866c05c9cd8be078e53a Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:38:01 -0600
+Subject: [PATCH 07/74] gm107: generate a real FECS golden GR context (bind
+ 0x03 -> save 0x09)
+
+boot_gm10x_ctxsw stashes the decoded GM10x GR netlist; activate_legacy replays netlist regions 4/5/6/7 onto a real Maxwell V1 instance block and saves it with FECS method 0x09 (WFI_GOLDEN_SAVE), polling CTXSW_MAILBOX(0), instead of handing out a zero-filled context image.
+
+GPC/TPC geometry read from the hardware (GPC count 0x409604, per-GPC TPC count 0x502608 + gpc*0x8000, per nouveau gf100_gr_oneinit). Fail-closed like the GV100 path.
+---
+ src/nvidia/kernel/adapter_start.rs |   3 +
+ src/nvidia/kernel/rmapi_engine.rs  | 136 ++++++++++++++++++++++++
+ src/nvidia/src/gpu/gr_golden.rs    | 163 +++++++++++++++++++++++++++++
+ 3 files changed, 302 insertions(+)
+
+diff --git a/src/nvidia/kernel/adapter_start.rs b/src/nvidia/kernel/adapter_start.rs
+index 292f85e..714d356 100644
+--- a/src/nvidia/kernel/adapter_start.rs
++++ b/src/nvidia/kernel/adapter_start.rs
+@@ -1733,6 +1733,9 @@ fn boot_gm10x_ctxsw(
+     )
+     .map_err(|_| -22)?;
+     let region = |id: u32| netlist.get(id).map(|r| r.bytes).ok_or(-22);
++    // Hand the decoded netlist to `activate_legacy` (which owns the VRAM allocator)
++    // so it can replay regions 4/5/6/7 and save the golden context (FECS `0x09`).
++    crate::rmapi_engine::stash_gm107_netlist(decoded);
+     let (fecs_data, fecs_code) = (region(0)?, region(1)?);
+     let (gpccs_data, gpccs_code) = (region(2)?, region(3)?);
+ 
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index 0b11654..e798f57 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -111,6 +111,42 @@ static mut FAULT_BATCH_SCRATCH: [CoalescedFault; 32] = [CoalescedFault::empty();
+ static mut SCRUB_PB_SCRATCH: [u32; nv_rs_core::gpu::gv100_ce_scrub::MAX_PUSH_DWORDS] =
+     [0; nv_rs_core::gpu::gv100_ce_scrub::MAX_PUSH_DWORDS];
+ 
++/// GM107 golden-context handoff. `boot_gm10x_ctxsw` (adapter_start) stashes the
++/// decoded GM10x GR netlist here after FECS/GPCCS boot; `activate_legacy` reads it
++/// to build the golden context, which needs the `LiveEngine` VRAM allocator that
++/// the bringup register guard does not have. Bringup is single-threaded, so a
++/// plain `static mut` is sufficient (matches `FAULT_BATCH_SCRATCH` above). Lives
++/// in the kernel lib (the gpu lib `forbid`s `unsafe_code`).
++pub const GM107_NETLIST_MAX: usize = 0x14000;
++static mut GM107_NETLIST_BUF: [u8; GM107_NETLIST_MAX] = [0; GM107_NETLIST_MAX];
++static mut GM107_NETLIST_LEN: u32 = 0;
++static mut GM107_NETLIST_PRESENT: bool = false;
++
++/// Stash the decoded GM10x GR netlist for the later golden-context build.
++pub fn stash_gm107_netlist(src: &[u8]) {
++    unsafe {
++        let n = if src.len() > GM107_NETLIST_MAX {
++            GM107_NETLIST_MAX
++        } else {
++            src.len()
++        };
++        GM107_NETLIST_BUF[..n].copy_from_slice(&src[..n]);
++        GM107_NETLIST_LEN = n as u32;
++        GM107_NETLIST_PRESENT = true;
++    }
++}
++
++/// Borrow the stashed netlist (`None` if GM107 boot did not run).
++pub fn gm107_netlist_ref() -> Option<&'static [u8]> {
++    unsafe {
++        if GM107_NETLIST_PRESENT {
++            Some(&GM107_NETLIST_BUF[..GM107_NETLIST_LEN as usize])
++        } else {
++            None
++        }
++    }
++}
++
+ /// Per-GPU `(pci, irq_handle, generation)` table so multi-GPU systems never overwrite or steal
+ /// another GPU's cold IRQ registration across probes, reactivations, or Xid recovery re-arms.
+ static COLD_IRQ_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+@@ -2782,7 +2818,107 @@ impl LiveEngine {
+         // BIND_ERROR 2 (SNOOP_WITHOUT_BAR1) and the runlist never leaves PENDING; stock
+         // leaves 0x10000000 here.
+         self.wr32(0x2254, 0x1000_0000);
++        // GM107 golden GR context: replay the GM10x netlist register lists (regions
++        // 4/5/6/7) onto the bound scratch context and save it with FECS method 0x09
++        // (WFI_GOLDEN_SAVE), so per-TSG contexts clone a real golden image instead of
++        // the zero-filled placeholder. Fail-closed (matches the GV100 `activate`
++        // contract): a failed golden leaves the engine inactive.
++        // Enable the engine so the V1 page-directory helpers work, then build the
++        // GM107 golden context (fail-closed: a failed golden leaves it inactive).
+         self.active = true;
++        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
++            self.active = self.run_gm107_golden(main_sz);
++        }
++    }
++
++    /// GM107 golden GR context. Replays the stashed GM10x GR netlist register lists
++    /// (`sw_bundle_init` region 4, `sw_ctx_load` region 5, `sw_non_ctx_load` region 6,
++    /// `sw_method_init` region 7) onto the bound scratch context and saves it with
++    /// FECS method `0x09` (`_nv013582rm` mode 2, WFI_GOLDEN_SAVE), polling
++    /// `CTXSW_MAILBOX(0)` (`0x409800`). GPC/TPC geometry is read from the hardware
++    /// exactly as nouveau `gf100_gr_oneinit` does (GPC count `0x409604` bits 0-4;
++    /// per-GPC TPC count `0x502608 + gpc*0x8000` low 8 bits), and the bind/save
++    /// target is a real Maxwell V1 instance block (not `ctx_vram`). Returns whether
++    /// the golden context was created.
++    fn run_gm107_golden(&mut self, ctx_size: u64) -> bool {
++        use nv_rs_core::gpu::{gr_golden, gr_netlist};
++        const EMPTY_REGION: &[u8] = &[];
++        let decoded_opt = gm107_netlist_ref();
++        if decoded_opt.is_none() {
++            return false;
++        }
++        let decoded = decoded_opt.unwrap();
++        let parsed_opt = gr_netlist::Netlist::parse(
++            decoded,
++            gr_netlist::Limits { max_bytes: decoded.len(), max_regions: 4096 },
++        ).ok();
++        if parsed_opt.is_none() {
++            return false;
++        }
++        let nl = parsed_opt.unwrap();
++        let r4 = if let Some(r) = nl.get(4) { r.bytes } else { EMPTY_REGION };
++        let r5 = if let Some(r) = nl.get(5) { r.bytes } else { EMPTY_REGION };
++        let r6 = if let Some(r) = nl.get(6) { r.bytes } else { EMPTY_REGION };
++        let r7 = if let Some(r) = nl.get(7) { r.bytes } else { EMPTY_REGION };
++
++        // Hardware GPC/TPC geometry, matching nouveau gf100_gr_oneinit: GPC count
++        // from `0x409604` bits 0-4, per-GPC TPC count from `GPC_UNIT(gpc, 0x2608)`
++        // = `0x502608 + gpc*0x8000` low 8 bits.
++        let gpc_count = (self.rd32(0x409604) & 0x1f) as u8;
++        let mut counts = [0u8; 32];
++        let mut total_tpcs = 0u32;
++        let gpcs = (gpc_count as usize).min(32);
++        for i in 0..gpcs {
++            let tpc = (self.rd32(0x502608 + u64::from(i) * 0x8000) & 0xff) as u8;
++            counts[i] = tpc;
++            total_tpcs += u32::from(tpc);
++        }
++        let regions = gr_golden::GoldenRegions {
++            sw_bundle_init: r4,
++            sw_ctx_load: r5,
++            sw_method_init: r7,
++            sw_veid_bundle_init: EMPTY_REGION,
++            gpc_tpc_counts: counts,
++            gpc_count,
++            tpc_count: total_tpcs.min(255) as u8,
++        };
++
++        // Real Maxwell instance block (not ctx_vram): a V1 page directory mapping
++        // the golden-context VA to ctx_vram, PDB at inst+0x200, GR-ctx (WFI) pointer
++        // at inst+0x210/0x214 — the RAMINSTANCE layout nouveau uses for the golden
++        // context. Bind/save that instance block.
++        let vas = self.uvm_create_vas();
++        if vas.is_none() {
++            return false;
++        }
++        let (pde, _) = vas.unwrap();
++        if self
++            .uvm_map_range(pde, pde, GOLDEN_CTX_VA, self.gr_ctx_vram, ctx_size, true)
++            .is_none()
++        {
++            return false;
++        }
++        let inst_opt = self.alloc_vram(0x1000, 0x1000);
++        if inst_opt.is_none() {
++            return false;
++        }
++        let inst = inst_opt.unwrap();
++        self.pramin_zero(inst, 0x1000);
++        let pdb_lo = ((pde as u32) & !0xfff) | 0xc00;
++        let pdb_hi = (pde >> 32) as u32;
++        self.pramin_write32(inst + 0x200, pdb_lo);
++        self.pramin_write32(inst + 0x204, pdb_hi);
++        self.pramin_write32(inst + 0x208, 0xffff_ffff);
++        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
++        let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
++        let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
++        self.pramin_write32(inst + 0x210, wfi_lo);
++        self.pramin_write32(inst + 0x214, wfi_hi);
++
++        // Golden header word required before FECS method 0x09 (`_nv033210rm`).
++        self.pramin_write32(self.gr_ctx_vram + 0x1c, 1);
++        let st = gr_golden::create_golden_gm107(self, inst, &regions, r6);
++        st == NvStatus::OK
+     }
+ 
+     /// Configures MIG hardware capability based on GPU architecture family:
+diff --git a/src/nvidia/src/gpu/gr_golden.rs b/src/nvidia/src/gpu/gr_golden.rs
+index 87a7e7f..77a1750 100644
+--- a/src/nvidia/src/gpu/gr_golden.rs
++++ b/src/nvidia/src/gpu/gr_golden.rs
+@@ -644,6 +644,133 @@ pub fn create_golden<I: Io>(
+     create_golden_diag(io, inst_block_phys, regions, &GlobalCtxBuffers::default()).status
+ }
+ 
++/// GM107 (Maxwell-1) non-secure FECS golden context: replays the GR netlist
++/// register lists `sw_ctx_load` (region 5), `sw_bundle_init` (region 4),
++/// `sw_non_ctx_load` (region 6, the list that matched 125/181 live stock registers
++/// when the GM10x netlist was identified) and `sw_method_init` (region 7), then
++/// binds (`0x03`) and saves the golden context (`0x09`, WFI_GOLDEN_SAVE), polling
++/// `CTXSW_MAILBOX(0)` (`0x409800`). Unlike the GV100 path it carries no 64-VEID
++/// broadcast, no fixed 3-PPC-per-GPC and no 6-GPC clamp: the GPC/TPC geometry is
++/// supplied by the caller from the hardware.
++///
++/// Sequence: `wait_gr_idle` -> `ctxsw_reset` (`_nv031734rm`) -> `fecs_bind`
++/// (`_nv031605rm`, method `0x03`) -> `replay_init_lists_gm107` (`_nv033275rm`
++/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`).
++pub fn create_golden_gm107<I: Io>(
++    io: &mut I,
++    inst_block_phys: u64,
++    regions: &GoldenRegions<'_>,
++    non_ctx_load: &[u8],
++) -> NvStatus {
++    let st = wait_gr_idle(io);
++    if st != NvStatus::OK {
++        return st;
++    }
++    let st = ctxsw_reset(io);
++    if st != NvStatus::OK {
++        return st;
++    }
++    let st = fecs_bind(io, inst_block_phys);
++    if st != NvStatus::OK {
++        return st;
++    }
++    let st = replay_init_lists_gm107(io, regions, non_ctx_load);
++    if st != NvStatus::OK {
++        return st;
++    }
++    fecs_golden_save(io, inst_block_phys)
++}
++
++/// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
++/// the bound Graphics context. Geometry (per-GPC TPC counts and `CWD_FS`) comes
++/// from `regions` (read from hardware by the caller), not from GV100 constants.
++pub fn replay_init_lists_gm107<I: Io>(
++    io: &mut I,
++    regions: &GoldenRegions<'_>,
++    non_ctx_load: &[u8],
++) -> NvStatus {
++    let st = wait_gr_idle(io);
++    if st != NvStatus::OK {
++        return st;
++    }
++
++    // sw_ctx_load (netlist region 5): 12-byte (addr, index, value) triples.
++    for chunk in regions.sw_ctx_load.as_chunks::<12>().0 {
++        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
++        let value = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
++        io.write32(addr, value);
++    }
++
++    // GM107 floorsweep: per-GPC TPC counts (CWD + PD) and CWD_FS, from hardware
++    // counts (no 64-VEID / 3-PPC / 6-GPC GV100 assumptions).
++    if regions.gpc_count != 0 {
++        for word_idx in 0..4usize {
++            let base = word_idx * 8;
++            let mut packed = 0u32;
++            for lane in 0..8usize {
++                let cnt = u32::from(regions.gpc_tpc_counts[base + lane] & 0xf);
++                packed |= cnt << (lane * 4);
++            }
++            io.write32(CWD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
++            io.write32(PD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
++        }
++        io.write32(
++            CWD_FS,
++            (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
++        );
++    }
++
++    let st = wait_gr_idle(io);
++    if st != NvStatus::OK {
++        return st;
++    }
++
++    // Save & clear the FE halt register around the bundle broadcast.
++    let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
++    let _ = io.read32(FE_CTXSW_HALT_REG);
++    io.write32(FE_CTXSW_HALT_REG, 0);
++
++    // Enable bundle broadcast and replay sw_bundle_init (region 4) then
++    // sw_non_ctx_load (region 6); both are 8-byte (addr, data) pair lists.
++    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
++    let st = replay_bundle_list(io, regions.sw_bundle_init);
++    if st != NvStatus::OK {
++        io.write32(FE_BUNDLE_CONFIG, 0);
++        io.write32(FE_CTXSW_HALT_REG, saved_404154);
++        return st;
++    }
++    let st = replay_bundle_list(io, non_ctx_load);
++    io.write32(FE_BUNDLE_CONFIG, 0);
++    io.write32(FE_CTXSW_HALT_REG, saved_404154);
++    if st != NvStatus::OK {
++        return st;
++    }
++
++    let st = wait_gr_idle(io);
++    if st != NvStatus::OK {
++        return st;
++    }
++
++    // sw_method_init (netlist region 7): 8-byte (addr, data) pairs, unknown class skipped.
++    let mut last_data = 0u32;
++    let mut first = true;
++    for chunk in regions.sw_method_init.as_chunks::<8>().0 {
++        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
++        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
++        if method_class_kind(addr as u16) == 4 {
++            continue;
++        }
++        if first || data != last_data {
++            io.write32(FE_METHOD_DATA, data);
++            last_data = data;
++            first = false;
++        }
++        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
++    }
++
++    wait_gr_idle(io)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -826,4 +953,40 @@ mod tests {
+         let st = create_golden(&mut gr, 0x7_fdb9_0000, &GoldenRegions::default());
+         assert_eq!(st, GENERIC);
+     }
++
++    #[test]
++    fn create_golden_gm107_binds_then_saves_0x09() {
++        let mut ctx_load = [0u8; 12];
++        ctx_load[0..4].copy_from_slice(&0x40_5000u32.to_le_bytes());
++        ctx_load[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
++        let bundle = [0x04, 0x00, 0x01, 0x00, 0x22, 0x11, 0x00, 0x00];
++        let non_ctx = [0x08, 0x00, 0x01, 0x00, 0x44, 0x33, 0x00, 0x00];
++        let methods = [0xc0, 0xc3, 0x01, 0x00, 0x66, 0x55, 0x00, 0x00];
++        let mut gpc_tpc_counts = [0u8; 32];
++        gpc_tpc_counts[..3].copy_from_slice(&[4, 4, 4]);
++        let regions = GoldenRegions {
++            sw_bundle_init: &bundle,
++            sw_ctx_load: &ctx_load,
++            sw_method_init: &methods,
++            sw_veid_bundle_init: &[],
++            gpc_tpc_counts,
++            gpc_count: 3,
++            tpc_count: 12,
++        };
++        let mut gr = FakeGr::new();
++        let st = create_golden_gm107(&mut gr, 0x7_fdb9_0000, &regions, &non_ctx);
++        assert_eq!(st, NvStatus::OK);
++        // Bind (0x03) then golden save (0x09).
++        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
++        assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
++        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
++        assert!(gr
++            .writes
++            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
++        // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
++        assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
++        // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.
++        assert!(gr.writes.contains(&(0x40_5000, 0xdead_beef)));
++        assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 0x0001_0008)));
++    }
+ }
+-- 
+2.56.1
+

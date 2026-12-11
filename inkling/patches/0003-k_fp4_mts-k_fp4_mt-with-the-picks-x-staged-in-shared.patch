@@ -1,0 +1,197 @@
+From 568e91b30e6d2d39dc9f7c5de52912e97f02f563 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:18:43 -0600
+Subject: [PATCH 03/20] k_fp4_mts: k_fp4_mt with the picks x staged in shared
+ memory (same bits); m10bench
+
+---
+ ink2_kern.cuh | 81 +++++++++++++++++++++++++++++++++++++++++++++++++
+ m10bench.cu   | 84 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 165 insertions(+)
+ create mode 100644 m10bench.cu
+
+diff --git a/ink2_kern.cuh b/ink2_kern.cuh
+index 856a250..fc1d0d3 100644
+--- a/ink2_kern.cuh
++++ b/ink2_kern.cuh
+@@ -2356,6 +2356,87 @@ __global__ void __launch_bounds__(TPB) k_fp4_mt(const uint8_t* __restrict__ W, s
+     }
+ }
+ 
++
++// m10-opt: k_fp4_mt with the job's input rows in shared memory. On Maxwell (sm_50) k_fp4_mt's per-pick float4 loads of x go
++// through the L1/texture path for every block and pick (~9 bytes of x a byte of weights at T = 3) and cap it at ~23-33 GB/s on
++// an M10 die; here each block stages its picks' x blocks once (KC lane-blocks a chunk, 68 floats a block: four lanes' blocks in
++// different banks) and reads them from shared memory. Same lanes, rows, decode and sums in the same order: the same bits.
++template <int NBLK, int LPR, int TPB, int KC>
++__global__ void __launch_bounds__(TPB) k_fp4_mts(const uint8_t* __restrict__ W, size_t estride, int rows, const float* __restrict__ x, int ldx,
++                                                 int xbypair, const float* escale, const MJob* jobs, const int* njobs, float* y, int ldy) {
++    constexpr int BPL = NBLK / LPR, RPW = 32 / LPR, NCH = (BPL + KC - 1) / KC, CB = KC * LPR, XS = 68;
++    __shared__ float tab[16], sct[256];
++    __shared__ __align__(16) float xs[MT][CB * XS];
++    if (blockIdx.y >= *njobs) return;
++    const MJob jb = jobs[blockIdx.y];
++    if (threadIdx.x < 16) tab[threadIdx.x] = c_fp4[threadIdx.x];
++    for (int i = threadIdx.x; i < 256; i += TPB) sct[i] = ue4m3((uint8_t) i);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = (blockIdx.x * (TPB / 32) + warp) * RPW + lane / LPR;
++    const bool live = row < rows;
++    const uint8_t* codes = W + (size_t) jb.e * estride + (size_t) (live ? row : 0) * NBLK * 32;
++    const uint32_t* scales = (const uint32_t*) (W + (size_t) jb.e * estride + (size_t) rows * NBLK * 32) + (size_t) (live ? row : 0) * NBLK;
++    float acc[MT] = {};
++    for (int ch = 0; ch < NCH; ++ch) {
++        const int k0 = ch * KC, kn = min(KC, BPL - k0), b0 = k0 * LPR, nb = kn * LPR;
++        __syncthreads();   // the last chunk read (the first time: tab and sct written)
++        for (int i = threadIdx.x; i < jb.n * nb * 16; i += TPB) {
++            const int j = i / (nb * 16), r = i - j * (nb * 16), bb = r >> 4, q = r & 15;
++            const float* xr = x + (size_t) (xbypair ? jb.pair[j] : jb.pair[j] / TOPK) * ldx + (size_t) (b0 + bb) * 64;
++            *(float4*) (&xs[j][bb * XS + q * 4]) = __ldg((const float4*) xr + q);
++        }
++        __syncthreads();
++        if (!live) continue;
++        for (int kk = 0; kk < kn; ++kk) {
++            const int b = (lane % LPR) + LPR * (k0 + kk), bl = (lane % LPR) + LPR * kk;
++            const uint4 c0 = __ldg((const uint4*) (codes + b * 32)), c1 = __ldg((const uint4*) (codes + b * 32 + 16));
++            const uint32_t sc = __ldg(scales + b);
++            const uint32_t q[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
++            float wv[64];
++            float dsb[4];
++#pragma unroll
++            for (int sb = 0; sb < 4; ++sb) {
++                dsb[sb] = sct[(sc >> (8 * sb)) & 0xFFu];
++#pragma unroll
++                for (int hw = 0; hw < 2; ++hw) {
++                    const uint32_t qq = q[sb * 2 + hw];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const uint32_t c = (qq >> (8 * j)) & 0xFFu;
++                        wv[sb * 16 + hw * 4 + j] = tab[c & 15];
++                        wv[sb * 16 + 8 + hw * 4 + j] = tab[c >> 4];
++                    }
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < MT; ++j) {
++                if (j >= jb.n) break;
++                const float* xv = &xs[j][bl * XS];
++                float bsum = 0;
++#pragma unroll
++                for (int sb = 0; sb < 4; ++sb) {
++                    const float4 l0 = *(const float4*) (xv + sb * 16), l1 = *(const float4*) (xv + sb * 16 + 4);
++                    const float4 h0 = *(const float4*) (xv + sb * 16 + 8), h1 = *(const float4*) (xv + sb * 16 + 12);
++                    const float xl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w}, xh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
++                    float a = 0;
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) a += wv[sb * 16 + i] * xl[i] + wv[sb * 16 + 8 + i] * xh[i];
++                    if (LPR == 1) bsum += a * dsb[sb];
++                    else acc[j] += a * dsb[sb];
++                }
++                if (LPR == 1) acc[j] += bsum;
++            }
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < MT; ++j) {
++        float a = acc[j];
++#pragma unroll
++        for (int o = LPR / 2; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
++        if (live && j < jb.n && lane % LPR == 0) y[(size_t) jb.pair[j] * ldy + row] = escale ? a * escale[jb.e] : a;
++    }
++}
++
+ // ------------------------------------------------------------------------------------------------ p6b: fused kernels for windows
+ // (T <= MAXT rows: MTP / n-gram verification and short prompts). Row t of each fused kernel does what the T = 1 kernel does.
+ 
+diff --git a/m10bench.cu b/m10bench.cu
+new file mode 100644
+index 0000000..88de1f1
+--- /dev/null
++++ b/m10bench.cu
+@@ -0,0 +1,84 @@
++// m10bench.cu (m10-opt): the writing path's expert kernels at the M10 four-die shapes (INK2_NC=4: FF_C 320), one die, random
++// NVFP4 weights in the engine's planar layout. T = 1 (rows7 / rows6) and draft windows (k_fp4_mt), GB/s of weights read.
++//   nvcc -O2 -std=c++17 -arch=sm_50 -DINK2_NC=4 -o m10bench m10bench.cu
++#include "ink2_kern.cuh"
++#include <algorithm>
++#include <random>
++#include <vector>
++using namespace ink2;
++template <class F> static float timeit(F f, int n = 300) {
++    cudaEvent_t a, b;
++    CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
++    for (int i = 0; i < 10; ++i) f();
++    CK(cudaEventRecord(a));
++    for (int i = 0; i < n; ++i) f();
++    CK(cudaEventRecord(b)); CK(cudaEventSynchronize(b));
++    float ms = 0; CK(cudaEventElapsedTime(&ms, a, b));
++    return ms * 1000.0f / n;
++}
++static void* rnd(size_t bytes, unsigned seed) {
++    std::vector<uint8_t> h(bytes); std::mt19937 g(seed);
++    for (auto& x : h) x = (uint8_t) (g() & 0x77);
++    void* d; CK(cudaMalloc(&d, bytes)); CK(cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice)); return d;
++}
++template <class T> static T* up(const std::vector<T>& v) { T* d; CK(cudaMalloc(&d, v.size() * sizeof(T))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return d; }
++int main() {
++    static_assert(NC == 4 && FF_C == 320, "build with -DINK2_NC=4");
++    const size_t gu_e = (size_t) 2 * FF_C * (N / 64) * 36, dn_e = (size_t) N * (FF_C / 64) * 36;
++    const uint8_t* gu = (const uint8_t*) rnd(gu_e * NE, 1);
++    const uint8_t* dn = (const uint8_t*) rnd(dn_e * NE, 2);
++    std::mt19937 g(3); std::uniform_real_distribution<float> u(-1, 1);
++    std::vector<float> hx((size_t) MAXT * N), hh((size_t) MAXT * TOPK * FF_C), he(NE, 1.0f);
++    for (auto& v : hx) v = u(g);
++    for (auto& v : hh) v = u(g);
++    float* x = up(hx); float* h = up(hh); float* esc = up(he);
++    float *y, *y2; CK(cudaMalloc(&y, (size_t) MAXT * TOPK * N * 4)); CK(cudaMalloc(&y2, (size_t) MAXT * TOPK * N * 4));
++    // T = 1: 8 picks of distinct experts
++    std::vector<EJob> hj; for (int k = 0; k < TOPK; ++k) hj.push_back(EJob{0, k, 7 + 13 * k});
++    EJob* jobs = up(hj);
++    const double gu8 = 8.0 * gu_e / 1e3, dn8 = 8.0 * dn_e / 1e3;   // KB -> GB/s with us
++    std::printf("T=1, 8 experts: gate_up %.0f KB, down %.0f KB\n", gu8, dn8);
++    auto r1 = [&](const char* n, float us, double kb) { std::printf("  %-34s %8.1f us %6.1f GB/s\n", n, us, kb / us); };
++    r1("gate_up rows7<36,4,256> (prod)", timeit([&] { k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, 8), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, jobs, y, 2 * FF_C); }), gu8);
++    r1("gate_up rows7<36,4,128>", timeit([&] { k_fp4_rows7<36, 4, 128><<<dim3(2 * FF_C / 32, 8), 128>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, jobs, y, 2 * FF_C); }), gu8);
++    r1("gate_up rows7<36,4,64>", timeit([&] { k_fp4_rows7<36, 4, 64><<<dim3(2 * FF_C / 16, 8), 64>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, jobs, y, 2 * FF_C); }), gu8);
++    r1("down rows6<5,32,4> (prod)", timeit([&] { k_fp4_rows6<5, 32, 4><<<dim3(N / 128, 8), 128>>>(dn, dn_e, N, h, FF_C, 1, esc, jobs, y, N); }), dn8);
++    r1("down rows6<5,32,2>", timeit([&] { k_fp4_rows6<5, 32, 2><<<dim3(N / 64, 8), 64>>>(dn, dn_e, N, h, FF_C, 1, esc, jobs, y, N); }), dn8);
++    r1("down rows6<5,32,1>", timeit([&] { k_fp4_rows6<5, 32, 1><<<dim3(N / 32, 8), 32>>>(dn, dn_e, N, h, FF_C, 1, esc, jobs, y, N); }), dn8);
++    // windows: T tokens x 8 picks, experts drawn so that some repeat (as real windows do)
++    for (int T : {2, 3, 4, 6}) {
++        std::vector<int> topi(T * TOPK); std::mt19937 gg(10 + T);
++        for (int t = 0; t < T; ++t) {
++            std::vector<int> pick;
++            while ((int) pick.size() < TOPK) { int e = (int) (gg() % 40); if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e); }
++            for (int k = 0; k < TOPK; ++k) topi[t * TOPK + k] = pick[k];
++        }
++        int* dtopi = up(topi);
++        MJob* mj; int* nmj; CK(cudaMalloc(&mj, sizeof(MJob) * MAXT * TOPK)); CK(cudaMalloc(&nmj, 4));
++        k_mt_jobs<<<1, 128>>>(dtopi, T * TOPK, mj, nmj);
++        int njh = 0; CK(cudaMemcpy(&njh, nmj, 4, cudaMemcpyDeviceToHost));
++        std::vector<int> distinct(topi); std::sort(distinct.begin(), distinct.end()); distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
++        const double ne = (double) distinct.size(), kgu = ne * gu_e / 1e3, kdn = ne * dn_e / 1e3;
++        const int nj = T * TOPK;
++        std::printf("T=%d: %d picks, %d distinct experts, %d jobs\n", T, nj, (int) ne, njh);
++        r1("gate_up mt<36,4,256> (prod)", timeit([&] { k_fp4_mt<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, mj, nmj, y, 2 * FF_C); }), kgu);
++        r1("down mt<5,1,128> (prod)", timeit([&] { k_fp4_mt<5, 1, 128><<<dim3(N / 128, nj), 128>>>(dn, dn_e, N, h, FF_C, 1, esc, mj, nmj, y, N); }), kdn);
++        const size_t yb = (size_t) MAXT * TOPK * N * 4;
++        auto same = [&](auto fa, auto fb) {
++            CK(cudaMemset(y, 0, yb)); CK(cudaMemset(y2, 0, yb)); fa(); fb(); CK(cudaDeviceSynchronize());
++            std::vector<uint32_t> a(yb / 4), b2(yb / 4);
++            CK(cudaMemcpy(a.data(), y, yb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), y2, yb, cudaMemcpyDeviceToHost));
++            return a == b2 ? "bits same" : "BITS DIFFER";
++        };
++        auto gu_p = [&] { k_fp4_mt<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, mj, nmj, y, 2 * FF_C); };
++        auto dn_p = [&] { k_fp4_mt<5, 1, 128><<<dim3(N / 128, nj), 128>>>(dn, dn_e, N, h, FF_C, 1, esc, mj, nmj, y, N); };
++#define GUS(KC, TPB) { auto f = [&] { k_fp4_mts<36, 4, TPB, KC><<<dim3(2 * FF_C / (TPB / 4), nj), TPB>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, mj, nmj, y2, 2 * FF_C); }; \
++        r1("gate_up mts<36,4," #TPB "," #KC ">", timeit(f), kgu); std::printf("    %s\n", same(gu_p, f)); }
++#define DNS(KC, TPB) { auto f = [&] { k_fp4_mts<5, 1, TPB, KC><<<dim3(N / TPB, nj), TPB>>>(dn, dn_e, N, h, FF_C, 1, esc, mj, nmj, y2, N); }; \
++        r1("down mts<5,1," #TPB "," #KC ">", timeit(f), kdn); std::printf("    %s\n", same(dn_p, f)); }
++        GUS(1, 256) GUS(3, 256) GUS(9, 256) GUS(3, 128) GUS(3, 512)
++        DNS(5, 128) DNS(5, 64) DNS(5, 256) DNS(1, 128)
++        CK(cudaFree(dtopi)); CK(cudaFree(mj)); CK(cudaFree(nmj));
++    }
++    return 0;
++}
+-- 
+2.56.1
+

@@ -1,0 +1,491 @@
+From 4a7b0306386ec0a73dd95eb083ce4c303fb18287 Mon Sep 17 00:00:00 2001
+From: morebrackets <19673572+morebrackets@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:53:39 -0800
+Subject: [PATCH] rmapi/ce: arch-aware PCE2LCE count & CE_GET_ALL_CAPS for
+ Pascal and Maxwell (#177)
+
+Root cause of cuInit failure on Tesla P40 (GP102GL, #177) and other
+Pascal/Maxwell GPUs:
+- CeMapping::from_registers() checked all 9 GV100 PCE2LCE_CONFIG
+  registers (0x104040..0x104060) for 0xbadxxxxx.
+- REA of 580.178.04 OBJCE HAL wiring (_nv005954rm -> +0x338/+0x330)
+  confirms chip-specific PCE/GRCE config register counts:
+  * Maxwell (GM10x/GM20x): 0 PCE2LCE / 0 GRCE (0xb36cc0/0xb36cb0;
+    fixed CE0..CE2 topology without a 0x104040 crossbar).
+  * Pascal GP100 (Tesla P100): 6 PCE2LCE (_nv018946rm) / 2 GRCE (_nv018912rm).
+  * Pascal GP102..GP108 (Tesla P40, GTX 1080 Ti): 4 PCE2LCE (_nv018953rm) / 2 GRCE (_nv018912rm).
+  * Volta GV100: 9 PCE2LCE (_nv018952rm) / 2 GRCE (_nv018912rm).
+- Reading unimplemented 0x104050..0x104060 on GP102 returned 0xbadfxxxx,
+  leaving facts.ce = CeState::Unknown so 0x20802a0a (CE_GET_ALL_CAPS)
+  returned NV_ERR_NOT_SUPPORTED (0x56) and blocked cuInit(0).
+
+Changes:
+- Add pce_count_for_arch(), grce_count_for_arch(), and
+  CeMapping::from_registers_for_arch() in rmapi/providers/kernel_ce.rs
+  (filling unused PCE slots with PCE_ASSIGNED_LCE_NONE = 0xf).
+- Use CeMapping::from_registers_for_arch(facts.arch(), &words) in
+  Node::gpu_attach_registers().
+- Add ce_all_caps_for_arch() in rmapi/gpu.rs matching 580.178.04
+  _nv057479rm -> _nv018962rm + _nv039741rm while keeping GV100 behavior
+  100% bit-for-bit identical.
+- Add unit and end-to-end RM_CONTROL 0x20802a0a tests for GP102 (P40),
+  GP100 (P100), and GM206 (Maxwell).
+
+Verified:
+- cargo fmt --all -- --check
+- cargo clippy --workspace --all-targets -- -D warnings
+- cargo test --workspace (all passing including 4 new CE/Pascal/Maxwell tests)
+- make modules + check_kernel_module.py (0 GOT, 0 memcpy, 0 SIMD, largest_stack: 1000)
+- audit-codegen + check_native_codegen.py + test_gate_cases.py (28/28) + test_kernel_archive.py (5/5)
+
+Fixes #177
+---
+ src/nvidia/src/rmapi/gpu.rs                 |  95 ++++++++++++-
+ src/nvidia/src/rmapi/gpu_tests.rs           | 124 +++++++++++++++++
+ src/nvidia/src/rmapi/node.rs                |   2 +-
+ src/nvidia/src/rmapi/providers/kernel_ce.rs | 141 ++++++++++++++++++--
+ 4 files changed, 352 insertions(+), 10 deletions(-)
+
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 2781d702..f50aa3e8 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -3439,6 +3439,97 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
+     status::OK
+ }
+ 
++/// Architecture-aware `0x20802a0a` `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057479rm` -> `_nv018962rm`
++/// + `_nv039741rm`, 136 bytes).
++///
++/// - Volta (`GV100`, `0x140`): preserves exact `ce_all_caps` GV100 behavior.
++/// - Pascal (`GP100` / `GP102..GP108`, `0x130`): derives `presentMask` from the live unstubbed LCEs
++///   in `CeMapping` (`_nv019120rm` + `_nv057479rm`), falling back to `0x0f` if all PCEs read
++///   unassigned (`0xf`), and encodes GRCE (`0x01e3` shared / `0x01e1` dedicated) and async CE
++///   (`0x03e4` / `0x03e8` / `0x03e0`) capability words per `_nv018962rm` + `_nv039741rm`.
++/// - Maxwell (`GM10x`/`GM20x`, `0x110`/`0x120`): exposes the fixed CE0..CE2 topology (`0x07`:
++///   GRCE0 `0x01e1`, async CE1 `0x03e4`, async CE2 `0x03e8`).
++pub fn ce_all_caps_for_arch(
++    arch: [u32; 3],
++    mapping: &CeMapping,
++    active_nvlink_mask: u32,
++    params: &mut [u8],
++) -> NvStatus {
++    if arch[0] == 0x140 {
++        return ce_all_caps(active_nvlink_mask, params);
++    }
++    clear(params);
++    let lce_bits = (1u32 << kernel_ce::LCE_COUNT) - 1;
++    let unstubbed = (!mapping.stubbed()) & lce_bits;
++    let present_mask: u32 = match arch[0] {
++        0x110 | 0x120 => {
++            let m = unstubbed & 0x07;
++            if m != 0 {
++                m
++            } else {
++                0x07
++            }
++        }
++        0x130 => {
++            if unstubbed != 0 {
++                unstubbed
++            } else {
++                0x0f
++            }
++        }
++        _ => {
++            if unstubbed != 0 {
++                unstubbed
++            } else {
++                0x0f
++            }
++        }
++    };
++    let grce_limit = match arch[0] {
++        0x110 | 0x120 => 1usize,
++        _ => kernel_ce::GRCE_COUNT,
++    };
++    let mut async_idx = 0usize;
++    let mut lce = 0usize;
++    while lce < kernel_ce::LCE_COUNT {
++        if (present_mask >> lce) & 1 != 0 {
++            let cap: u16 = if lce < grce_limit {
++                let shared = arch[0] == 0x130
++                    && lce < mapping.grce.len()
++                    && (mapping.grce[lce] & kernel_ce::GRCE_SHARED) != 0;
++                if shared {
++                    0x01e3
++                } else {
++                    0x01e1
++                }
++            } else {
++                let c = match async_idx {
++                    0 => 0x03e4,
++                    1 => 0x03e8,
++                    _ => {
++                        if active_nvlink_mask != 0 {
++                            0x03f0
++                        } else {
++                            0x03e0
++                        }
++                    }
++                };
++                async_idx += 1;
++                c
++            };
++            if 2 * lce + 1 < params.len() {
++                params[2 * lce] = (cap & 0xff) as u8;
++                params[2 * lce + 1] = (cap >> 8) as u8;
++            }
++        }
++        lce += 1;
++    }
++    if params.len() >= 0x84 {
++        put(params, 0x80, present_mask);
++    }
++    status::OK
++}
++
+ /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)
+ /// pairs; each value becomes the byte GPU+0x6d66+index. A count outside the range, or any
+ /// index of 41 or more, is INVALID_ARGUMENT and nothing reaches the caller.
+@@ -5945,7 +6036,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 status::OK
+             }
+             CMD_CE_ALL_CAPS => match gpu.ce {
+-                CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
++                CeState::Loaded(mapping) => {
++                    ce_all_caps_for_arch(gpu.arch(), &mapping, gpu.active_nvlink_mask, params)
++                }
+                 _ => status::NOT_SUPPORTED,
+             },
+             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index b3a636d0..9a1e3a73 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -1433,6 +1433,130 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
+     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
+ }
+ 
++#[test]
++fn ce_all_caps_succeeds_for_pascal_gp102_gp100_and_maxwell_end_to_end() {
++    use crate::rmapi::node::ATTACH_REGISTERS;
++
++    let run_case = |boot0: u32, attach_vals: [u32; ATTACH_REGISTERS.len()]| -> (u32, [u8; 136]) {
++        let mut node = Box::new(Node::new());
++        let mut gpu = v100(0);
++        gpu.facts.as_mut().unwrap().boot0 = boot0;
++        node.gpus.add(gpu).unwrap();
++        node.gpu_open(0).unwrap();
++        node.gpu_attach_registers(0, &attach_vals).unwrap();
++
++        let call = |cmd: u32| Call {
++            escape: cmd,
++            control_node: true,
++            caller: caller(1, true, 1),
++        };
++        let alloc = |node: &mut Node,
++                     client: u32,
++                     parent: u32,
++                     object: u32,
++                     class: u32,
++                     params: &mut [u8]|
++         -> (u32, u32) {
++            let mut top = [0u8; 0x30];
++            top[0..4].copy_from_slice(&client.to_le_bytes());
++            top[4..8].copy_from_slice(&parent.to_le_bytes());
++            top[8..12].copy_from_slice(&object.to_le_bytes());
++            top[12..16].copy_from_slice(&class.to_le_bytes());
++            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++            let mut writes = UserWrites::default();
++            assert_eq!(
++                node.execute(&call(escape::RM_ALLOC), &mut top, params, &mut writes),
++                0
++            );
++            (word(&top, 40), word(&top, 8))
++        };
++
++        let (st, client) = alloc(&mut node, 0, 0, 0, 0x41, &mut [0u8; 4]);
++        assert_eq!(st, 0);
++        assert_eq!(
++            alloc(
++                &mut node,
++                client,
++                client,
++                0xd0,
++                CLASS_DEVICE,
++                &mut [0u8; 56]
++            )
++            .0,
++            0
++        );
++        assert_eq!(
++            alloc(
++                &mut node,
++                client,
++                0xd0,
++                0x50,
++                CLASS_SUBDEVICE,
++                &mut [0u8; 4]
++            )
++            .0,
++            0
++        );
++
++        let mut top = [0u8; 0x20];
++        top[0..4].copy_from_slice(&client.to_le_bytes());
++        top[4..8].copy_from_slice(&0x50u32.to_le_bytes());
++        top[8..12].copy_from_slice(&CMD_CE_ALL_CAPS.to_le_bytes());
++        top[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
++        top[24..28].copy_from_slice(&136u32.to_le_bytes());
++        let mut p = std::vec![0xa5u8; 136];
++        let (rc, reply) = escape_call(&mut node, &call(escape::RM_CONTROL), &top, &mut p);
++        assert_eq!(rc, 0);
++        let mut out = [0u8; 136];
++        out.copy_from_slice(&p[..136]);
++        (word(&reply, 28), out)
++    };
++
++    // Tesla P40 (GP102GL, boot0 = 0x132000a1): 4 PCEs + 2 GRCEs; PCE4..8 read 0xbadfxxxx (#177).
++    let mut gp102_vals = [0u32; ATTACH_REGISTERS.len()];
++    gp102_vals[0] = 0xa;
++    gp102_vals[1] = 1;
++    for v in &mut gp102_vals[2..13] {
++        *v = 0xbadf_5040;
++    }
++    gp102_vals[2] = 2;
++    gp102_vals[3] = 3;
++    gp102_vals[4] = 2;
++    gp102_vals[5] = 3;
++    gp102_vals[11] = kernel_ce::GRCE_SHARED | 2;
++    gp102_vals[12] = kernel_ce::GRCE_SHARED | 3;
++    let (st, params) = run_case(0x1320_00a1, gp102_vals);
++    assert_eq!(
++        st,
++        status::OK.0,
++        "GP102 CE_GET_ALL_CAPS must succeed (#177)"
++    );
++    assert_eq!(
++        u64::from_le_bytes(params[0x80..0x88].try_into().unwrap()),
++        0x0f
++    );
++    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
++    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x01e3);
++    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
++    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
++    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
++
++    // Maxwell GM206 (boot0 = 0x126000a1): all PCE2LCE/GRCE registers read 0xbadfxxxx.
++    let mut gm206_vals = [0u32; ATTACH_REGISTERS.len()];
++    for v in &mut gm206_vals[2..13] {
++        *v = 0xbadf_5040;
++    }
++    let (mx_st, mx_params) = run_case(0x1260_00a1, gm206_vals);
++    assert_eq!(mx_st, status::OK.0);
++    assert_eq!(
++        u64::from_le_bytes(mx_params[0x80..0x88].try_into().unwrap()),
++        0x07
++    );
++    assert_eq!(u16::from_le_bytes([mx_params[0], mx_params[1]]), 0x01e1);
++    assert_eq!(u16::from_le_bytes([mx_params[2], mx_params[3]]), 0x03e4);
++    assert_eq!(u16::from_le_bytes([mx_params[4], mx_params[5]]), 0x03e8);
++}
++
+ #[test]
+ fn nvml_client_escapes_and_rm_controls() {
+     use crate::rmapi::client;
+diff --git a/src/nvidia/src/rmapi/node.rs b/src/nvidia/src/rmapi/node.rs
+index 2f25a5f6..0627f4f0 100644
+--- a/src/nvidia/src/rmapi/node.rs
++++ b/src/nvidia/src/rmapi/node.rs
+@@ -2009,7 +2009,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
+         });
+         let mut words = [0u32; kernel_ce::REGISTERS.len()];
+         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
+-        facts.ce = match CeMapping::from_registers(&words) {
++        facts.ce = match CeMapping::from_registers_for_arch(facts.arch(), &words) {
+             Some(mapping) => CeState::Loaded(mapping),
+             None => CeState::Unknown,
+         };
+diff --git a/src/nvidia/src/rmapi/providers/kernel_ce.rs b/src/nvidia/src/rmapi/providers/kernel_ce.rs
+index 6acadf93..0b3f697b 100644
+--- a/src/nvidia/src/rmapi/providers/kernel_ce.rs
++++ b/src/nvidia/src/rmapi/providers/kernel_ce.rs
+@@ -39,20 +39,48 @@ use nv_rs_abi::NvStatus;
+ 
+ /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
+ pub const PCE_COUNT: usize = 9;
+-/// Graphics copy engines (OBJCE HAL +0x330).
++/// Graphics copy engines (OBJCE HAL +0x330 `_nv018912rm`).
+ pub const GRCE_COUNT: usize = 2;
+ /// Logical copy engines the GPU object constructs (GPU+0xdf4).
+ pub const LCE_COUNT: usize = 9;
++/// `NV_CE_PCE2LCE_CONFIG_PCE_ASSIGNED_LCE_NONE` (no LCE assigned to this PCE).
++pub const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
+ /// BAR0 offsets, in the order the kernel adapter reads them: PCE2LCE_CONFIG(0..9), then
+ /// GRCE_CONFIG(0..2).
+ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
+     0x10_4040, 0x10_4044, 0x10_4048, 0x10_404c, 0x10_4050, 0x10_4054, 0x10_4058, 0x10_405c,
+     0x10_4060, 0x10_4034, 0x10_4038,
+ ];
+-const GRCE_SHARED: u32 = 1 << 30;
++pub const GRCE_SHARED: u32 = 1 << 30;
+ /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
+ pub const ENGINES_BYTES: usize = 340;
+ 
++/// Number of `NV_CE_PCE2LCE_CONFIG(i)` registers (`0x104040 + 4*i`) for a pre-GSP chip,
++/// matching OBJCE HAL `+0x338` (`ceGetPce2lceConfigSize`) in `_nv005954rm` (580.178.04):
++/// - Maxwell (`0x110`/`0x120`): `0` (`0xb36cc0` — fixed CE0..CE2, no PCE2LCE crossbar)
++/// - Pascal `GP100` (`0x130`, `impl == 0`): `6` (`_nv018946rm`)
++/// - Pascal `GP102..GP108` (`0x130`, `impl != 0`): `4` (`_nv018953rm`)
++/// - Volta `GV100` (`0x140`): `9` (`_nv018952rm`)
++pub const fn pce_count_for_arch(arch: [u32; 3]) -> usize {
++    match (arch[0], arch[1]) {
++        (0x110 | 0x120, _) => 0,
++        (0x130, 0) => 6,
++        (0x130, _) => 4,
++        _ => PCE_COUNT,
++    }
++}
++
++/// Number of `NV_CE_GRCE_CONFIG(i)` registers (`0x104034 + 4*i`) for a pre-GSP chip,
++/// matching OBJCE HAL `+0x330` (`ceGetGrceConfigSize`) in `_nv005954rm` (580.178.04):
++/// - Maxwell (`0x110`/`0x120`): `0` (`0xb36cb0`)
++/// - Pascal & Volta (`0x130`/`0x140`): `2` (`_nv018912rm`)
++pub const fn grce_count_for_arch(arch: [u32; 3]) -> usize {
++    match arch[0] {
++        0x110 | 0x120 => 0,
++        _ => GRCE_COUNT,
++    }
++}
++
+ /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct CeMapping {
+@@ -61,18 +89,61 @@ pub struct CeMapping {
+ }
+ 
+ impl CeMapping {
+-    /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
++    /// From the GV100 values of [`REGISTERS`]. A word with the pattern the bus returns for a
+     /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
+     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
+-        if values.iter().any(|value| value >> 20 == 0xbad) {
+-            return None;
++        Self::from_registers_for_arch([0x140, 0, 0], values)
++    }
++
++    /// Architecture-aware decode of [`REGISTERS`] matching `_nv019120rm` + `_nv005954rm`:
++    /// only checks the `pce_count_for_arch` / `grce_count_for_arch` registers that exist on the
++    /// target chip, filling unused `pce2lce` slots with `PCE_ASSIGNED_LCE_NONE` (`0xf`).
++    ///
++    /// On Maxwell (`GM10x`/`GM20x`), there is no `0x104040` PCE2LCE crossbar (`pce_count == 0`,
++    /// `grce_count == 0`), so the fixed CE0..CE2 topology is returned directly without failing on
++    /// `0xbadfxxxx` reads of unimplemented Pascal/Volta registers.
++    pub fn from_registers_for_arch(
++        arch: [u32; 3],
++        values: &[u32; PCE_COUNT + GRCE_COUNT],
++    ) -> Option<Self> {
++        let pce_count = pce_count_for_arch(arch);
++        let grce_count = grce_count_for_arch(arch);
++        if pce_count == 0 && grce_count == 0 {
++            let mut pce2lce = [PCE_ASSIGNED_LCE_NONE; PCE_COUNT];
++            pce2lce[0] = 0;
++            pce2lce[1] = 1;
++            pce2lce[2] = 2;
++            return Some(Self {
++                pce2lce,
++                grce: [0; GRCE_COUNT],
++            });
+         }
+         let mut mapping = Self {
+-            pce2lce: [0; PCE_COUNT],
++            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+             grce: [0; GRCE_COUNT],
+         };
+-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
+-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
++        let mut i = 0;
++        while i < PCE_COUNT {
++            if i < pce_count {
++                let v = values[i];
++                if v >> 20 == 0xbad {
++                    return None;
++                }
++                mapping.pce2lce[i] = v;
++            }
++            i += 1;
++        }
++        let mut j = 0;
++        while j < GRCE_COUNT {
++            if j < grce_count {
++                let v = values[PCE_COUNT + j];
++                if v >> 20 == 0xbad {
++                    return None;
++                }
++                mapping.grce[j] = v;
++            }
++            j += 1;
++        }
+         Some(mapping)
+     }
+     /// `_nv019120rm`: bit i set when LCE i is stubbed.
+@@ -212,4 +283,58 @@ mod tests {
+         values[3] = 0xbad0_0200;
+         assert!(CeMapping::from_registers(&values).is_none());
+     }
++
++    #[test]
++    fn pascal_gp102_ignores_unmapped_pce4_to_pce8_registers() {
++        // GP102 (Tesla P40 / GTX 1080 Ti) has 4 PCEs (_nv018953rm) and 2 GRCEs (_nv018912rm).
++        // BAR0 0x104050..0x104060 (indices 4..9) return 0xbadfxxxx on real silicon (#177).
++        let arch = [0x130, 2, 0xa1];
++        assert_eq!(pce_count_for_arch(arch), 4);
++        assert_eq!(grce_count_for_arch(arch), 2);
++        let mut values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
++        values[0] = 2;
++        values[1] = 3;
++        values[2] = 2;
++        values[3] = 3;
++        values[PCE_COUNT] = GRCE_SHARED | 2;
++        values[PCE_COUNT + 1] = GRCE_SHARED | 3;
++        let mapping = CeMapping::from_registers_for_arch(arch, &values)
++            .expect("GP102 must ignore unimplemented PCE4..8 registers");
++        assert_eq!(mapping.pce2lce[4..], [PCE_ASSIGNED_LCE_NONE; 5]);
++        // LCE 0, 1 (shared GRCE) and 2, 3 (PCE-backed) are live; LCE 4..8 are stubbed.
++        assert_eq!(mapping.stubbed(), 0x1f0);
++
++        // A 0xbad read within the real 4-PCE range still fails closed.
++        values[3] = 0xbadf_5040;
++        assert!(CeMapping::from_registers_for_arch(arch, &values).is_none());
++    }
++
++    #[test]
++    fn pascal_gp100_ignores_unmapped_pce6_to_pce8_registers() {
++        // GP100 (Tesla P100) has 6 PCEs (_nv018946rm) and 2 GRCEs (_nv018912rm).
++        let arch = [0x130, 0, 0xa1];
++        assert_eq!(pce_count_for_arch(arch), 6);
++        let mut values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
++        values[..6].copy_from_slice(&[2, 3, 4, 4, 5, 5]);
++        values[PCE_COUNT] = GRCE_SHARED | 2;
++        values[PCE_COUNT + 1] = GRCE_SHARED | 3;
++        let mapping = CeMapping::from_registers_for_arch(arch, &values)
++            .expect("GP100 must ignore unimplemented PCE6..8 registers");
++        assert_eq!(mapping.pce2lce[6..], [PCE_ASSIGNED_LCE_NONE; 3]);
++        // LCE 0..5 are live; LCE 6..8 are stubbed.
++        assert_eq!(mapping.stubbed(), 0x1c0);
++    }
++
++    #[test]
++    fn maxwell_uses_fixed_ce_topology_without_pce2lce_registers() {
++        // Maxwell (GM10x/GM20x) has no 0x104040 PCE2LCE crossbar (0xb36cc0/0xb36cb0 -> 0).
++        let arch = [0x120, 6, 0xa1];
++        assert_eq!(pce_count_for_arch(arch), 0);
++        assert_eq!(grce_count_for_arch(arch), 0);
++        let values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
++        let mapping = CeMapping::from_registers_for_arch(arch, &values)
++            .expect("Maxwell must succeed even when PCE2LCE/GRCE registers read 0xbad");
++        // LCE 0, 1, 2 are live; LCE 3..8 are stubbed.
++        assert_eq!(mapping.stubbed(), 0x1f8);
++    }
+ }

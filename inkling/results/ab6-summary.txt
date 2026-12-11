@@ -1,0 +1,11 @@
+== ctl1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10)
+  ctl1-r1 fresh write 19.1 read 27.2 draft 291/543
+  ctl1-r2 fresh write 19.3 read 47.0 draft 322/591
+PROF drafter calls 1188, 13.419 ms a call; DSpark block 11.004 ms (4.0 rows), 1.69 steps a call at 1.425 ms
+PROF T=2-4 steps 560 gpu 77.961 ms/step, before-step gap 14.541 ms | embed 0.031 | mix+ctl 7.732 | norms 0.652 | qkv 8.3
+== ctl0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_CTL_TF=0 -e INK2_R32LDG=0)
+  ctl0-r1 fresh write 18.9 read 28.7 draft 371/710
+  ctl0-r2 fresh write 19.1 read 42.8 draft 371/698
+PROF drafter calls 1585, 13.711 ms a call; DSpark block 11.190 ms (4.0 rows), 1.73 steps a call at 1.423 ms
+PROF T=2-4 steps 790 gpu 78.430 ms/step, before-step gap 14.832 ms | embed 0.031 | mix+ctl 7.807 | norms 0.648 | qkv 8.3
+ab6 DONE

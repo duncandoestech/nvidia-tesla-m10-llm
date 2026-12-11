@@ -2,10 +2,10 @@
 
 Inkling 2 Mini runs on its own CUDA engine, Megla's Inkling 2 engine for Pascal/Maxwell cards.
 We split it over the four GM107 dies of one M10 (each die holds a quarter of every layer; the
-dies exchange activations twice a layer through host memory, since the M10 has no peer-to-peer)
+dies exchange activations twice a layer through host memory by default; push-mode peer-to-peer is an option, see below)
 and then tuned the writing path for these small dies. All runs use the open Rust driver ([../nvidia-rs/](../nvidia-rs/README.md)) at core
-clock N 45 (1255 MHz). The engine code is Megla's and is not included here; this page records
-what was changed and what it measured.
+clock N 45 (1255 MHz). Megla's engine itself is not included; our changes to it are in
+[`patches/`](patches/), and this page records what they measured.
 
 ## Result
 
@@ -56,3 +56,29 @@ and each new kernel was checked bit for bit against the one it replaces.
 - With the clock governor running and its thresholds set from the stock limits (see
   `../nvidia-rs/`), the same build measures prefill 128.9 | decode after 30k 17.3 | fresh decode
   22.8 t/s.
+
+## Using the patches
+
+The patches apply to Megla's Inkling 2 engine at commit `0bf52fd` (directory
+`engine-inkling2/`):
+
+```sh
+cd <megla-repo>                     # checked out at 0bf52fd
+git apply --directory=engine-inkling2 /path/to/inkling/patches/0000-ink2-four-M10-dies.patch
+git commit -am "four M10 dies"
+git am --directory=engine-inkling2/src $(ls /path/to/inkling/patches/*.patch | grep -v /0000-)
+```
+
+`0000` is the four-die port (`INK2_NC=4`); `0001`-`0020` are the tuning steps in the table above,
+plus push-mode peer exchanges between the dies (`INK2_XP2P=1`, needs the peer-to-peer setup in
+`../nvidia-rs/`). Checked: applied to a clean `0bf52fd`, the result matches our tree file for file.
+
+Best settings: `INK2_DRAFTER=dspark INK2_SPLIT_BLOCKS=10 INK2_GRAF=1 INK2_GRAF_WIN=1
+INK2_T1TTS=4 INK2_DS_SPLIT=1 INK2_PF_CHUNK=1024` (the other new switches default on).
+`INK2_PF_CHUNK=1024` is needed for the experts to fit in the dies' VRAM.
+
+- `NOTES-m10-opt.md`: the full working notes.
+- `scripts/`: `serve-m10.sh` (serve on the four dies), `seq.sh`/`ab.sh` (A/B then smoke test),
+  `mps.py` (ms per verify step: use it, raw t/s is noisy from draft acceptance), `smoke.py`,
+  `probe-long.py` (long-prompt read/decode probe). Paths point at our work directories.
+- `results/`: raw results (`results.jsonl`, `smoke.jsonl`) and the A/B summaries.

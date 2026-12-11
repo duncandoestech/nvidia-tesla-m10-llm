@@ -1,0 +1,236 @@
+From 5630a61acd0bc1561e989fad9440e0d77b1cf6d2 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:39:32 -0600
+Subject: [PATCH 59/74] rmapi: free VRAM from the client heap, NO_MEMORY on a
+ full heap
+
+Two bugs made a full GM107 die look like it had room left:
+
+- FB_GET_INFO_V2 answered HEAP_SIZE / HEAP_FREE as RAM minus the fixed V100 reserve
+  (0x44780 KiB) minus the bytes allocated, but the allocator places client memory only in
+  the client heap (gpu.video, on GM107 [1 MiB, 7.5 GiB)). cuMemGetInfo said 240 MiB free
+  while every cuMemAlloc failed. Both are now answered from that region, as the GSP path
+  does (fb_info_v2_client_heap).
+- The ALLOW_NONCONTIGUOUS retry refused an alignment above the page with INVALID_ARGUMENT
+  before checking whether the free pages add up, so a full heap came back as
+  CUDA_ERROR_INVALID_VALUE. Short of memory is now checked first (NO_MEMORY,
+  CUDA_ERROR_OUT_OF_MEMORY, as stock answers); the alignment rule still applies when
+  the pages are there.
+
+Hardware (4 dies, gm107_mclk=1): greedy fill 256 MiB .. 64 KiB stops with 512 KiB reported
+free (stock 192 KiB) and rc 2 on every size (was 240 MiB and rc 1). Inkling 2 Mini on 4 dies
+loads with the engine's default 150 MiB margin (was 512 MiB as a workaround), greedy text
+identical to the 1-die engine. Tests: noncontiguous_retry_full_heap_is_no_memory (fails on
+the old order), fb_info_v2_client_heap_answers_from_the_region.
+---
+ reports/kernel-module-codegen-validation.json |  6 +--
+ src/nvidia/src/rmapi/gpu.rs                   | 41 +++++++++++++-
+ src/nvidia/src/rmapi/gpu_tests.rs             | 25 +++++++++
+ src/nvidia/src/rmapi/memory.rs                | 54 ++++++++++++++++---
+ 4 files changed, 115 insertions(+), 11 deletions(-)
+
+diff --git a/reports/kernel-module-codegen-validation.json b/reports/kernel-module-codegen-validation.json
+index b6aeeac..5922e61 100644
+--- a/reports/kernel-module-codegen-validation.json
++++ b/reports/kernel-module-codegen-validation.json
+@@ -22,7 +22,7 @@
+   },
+   "largest_conservative_function_stack_bytes": 1000,
+   "ibt_gate_enforced": true,
+-  "functions_without_endbr": 3544,
++  "functions_without_endbr": 3546,
+   "endbr64_at_every_function_entry_informational": false,
+   "data_relocations_to_code": 227,
+   "data_relocation_targets_without_endbr": 0,
+@@ -31,8 +31,8 @@
+   "ambiguous_truncated_names": 0,
+   "unattributable_duplicate_names": 2,
+   "elf_machine": "Advanced Micro Devices X86-64",
+-  "object_sha256": "98381f634c77ca8d995cdaa963eab6df543e32894e3fc756e116ec9b8dd5032f",
+-  "module_sha256": "c33a4276e1dd94c021a75030dcfbb334b12c59df84da6f5d89be7b985c6a8d45",
++  "object_sha256": "54fc03383eb857c08c2388138b7959a6252a2e5df89418169e0d9ed97f03360e",
++  "module_sha256": "9cdb8d87da9a2e66f5b6a39936e7b1bb1dbb50eec43f0ceed18384a943a00815",
+   "undefined_kernel_symbols": [
+     "                 U BUG_func",
+     "                 U __SCT__might_resched",
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index cdbbf9e..c424de9 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -64,7 +64,7 @@ use crate::rmapi::ctrl_ext7;
+ use crate::rmapi::ctrl_ext8;
+ use crate::rmapi::ctrl_ext9;
+ use crate::rmapi::event;
+-use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
++use crate::rmapi::memory::{self, Backing, Extent, OsMemory, VideoRegion};
+ use crate::rmapi::providers::bif::{self, Atomics};
+ use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
+ use crate::rmapi::providers::kernel_bus::{self, Chipset};
+@@ -3138,6 +3138,24 @@ pub fn fb_info_v2_with_usable(
+     status::OK
+ }
+ 
++/// Answers `HEAP_SIZE` (0x09) and `HEAP_FREE` (0x16) of a `NV2080_CTRL_CMD_FB_GET_INFO_V2` reply
++/// from the client heap the VRAM allocator places in (`region`, `used` bytes allocated in it),
++/// as the GSP path does: the fixed V100 reserve made CUDA report up to 240 MiB free on a full
++/// GM107 die (cuMemGetInfo free > 0 while every cuMemAlloc failed).
++pub fn fb_info_v2_client_heap(region: Extent, used: u64, params: &mut [u8]) {
++    let heap = region.last.saturating_sub(region.base).saturating_add(1);
++    let heap_kib = (heap >> 10).min(u64::from(u32::MAX)) as u32;
++    let free_kib = (heap.saturating_sub(used) >> 10).min(u64::from(u32::MAX)) as u32;
++    let count = (get(params, 0) as usize).min(128);
++    for i in 0..count {
++        match get(params, 4 + 8 * i) {
++            0x9 => put(params, 8 + 8 * i, heap_kib),
++            0x16 => put(params, 8 + 8 * i, free_kib),
++            _ => {}
++        }
++    }
++}
++
+ /// Exact 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID from silicon fuses
+ /// (`0x2125c..0x21274`) + `PMC_BOOT_0 (0x0)` + `PMC_BOOT_42 (0xa00)`.
+ #[allow(clippy::too_many_arguments)]
+@@ -5731,7 +5749,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                         .video
+                         .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
+-                        Ok(used) => fb_info_v2_with_usable(bars, usable_vram, used, params),
++                        Ok(used) => {
++                            let st = fb_info_v2_with_usable(bars, usable_vram, used, params);
++                            match gpu.video {
++                                Some(v) if st == status::OK && v.base <= v.last => {
++                                    let region = Extent {
++                                        base: v.base,
++                                        last: v.last,
++                                    };
++                                    match self.classes.memory.video_heap_stats(entry.gpu_id, region)
++                                    {
++                                        Ok((in_region, _)) => {
++                                            fb_info_v2_client_heap(region, in_region, params);
++                                            status::OK
++                                        }
++                                        Err(st) => st,
++                                    }
++                                }
++                                _ => st,
++                            }
++                        }
+                         Err(st) => st,
+                     }
+                 }
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index 68abd99..f0991cc 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -3397,3 +3397,28 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
+         Some(gb203_id)
+     );
+ }
++
++#[test]
++fn fb_info_v2_client_heap_answers_from_the_region() {
++    // GM107 die: client heap [1 MiB, 7.5 GiB), 7,000 MiB allocated in it.
++    let region = crate::rmapi::memory::Extent {
++        base: 0x10_0000,
++        last: 0x1_dfff_ffff,
++    };
++    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
++    let mut fb = [0u8; 1028];
++    for (at, v) in [
++        (0usize, 3u32),
++        (4, 0x9),
++        (12, 0x16),
++        (20, 0x8),
++        (24, 0x80_0000),
++    ] {
++        fb[at..at + 4].copy_from_slice(&v.to_le_bytes());
++    }
++    fb_info_v2_client_heap(region, 7000 << 20, &mut fb);
++    let heap = 0x1_e000_0000u64 - 0x10_0000;
++    assert_eq!(word(&fb, 8), (heap >> 10) as u32);
++    assert_eq!(word(&fb, 16), ((heap - (7000u64 << 20)) >> 10) as u32);
++    assert_eq!(word(&fb, 24), 0x80_0000); // RAM_SIZE is left alone
++}
+diff --git a/src/nvidia/src/rmapi/memory.rs b/src/nvidia/src/rmapi/memory.rs
+index 7bc5b0a..ce62d62 100644
+--- a/src/nvidia/src/rmapi/memory.rs
++++ b/src/nvidia/src/rmapi/memory.rs
+@@ -798,12 +798,11 @@ fn video_request(
+         if params.physicality() != 3 {
+             return Err(status::NO_MEMORY);
+         }
+-        // The non-contiguous retry of ALLOW_NONCONTIGUOUS: refused by the allocator when
+-        // the alignment exceeds the page, short of memory when the free pages do not add
+-        // up, and otherwise a page list this model does not build.
+-        if align > frame_page {
+-            return Err(status::INVALID_ARGUMENT);
+-        }
++        // The non-contiguous retry of ALLOW_NONCONTIGUOUS: short of memory when the free
++        // pages do not add up, refused by the allocator when the alignment exceeds the
++        // page, and otherwise a page list this model does not build. Short of memory is
++        // checked first: a full heap answers NO_MEMORY (CUDA_ERROR_OUT_OF_MEMORY) as stock
++        // does, not INVALID_ARGUMENT for the aligned request that could not be placed.
+         let avail = if first > last {
+             0
+         } else if let Some(sorted) = sorted_used {
+@@ -824,6 +823,9 @@ fn video_request(
+         if avail < bytes {
+             return Err(status::NO_MEMORY);
+         }
++        if align > frame_page {
++            return Err(status::INVALID_ARGUMENT);
++        }
+         return Err(status::NOT_SUPPORTED);
+     };
+     params.set_physicality(2);
+@@ -1930,6 +1932,46 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn noncontiguous_retry_full_heap_is_no_memory() {
++        // ALLOW_NONCONTIGUOUS (attr physicality 3), 4 MiB aligned to 4 MiB, on a heap with
++        // no free page: CUDA's request on a full die. Stock answers NO_MEMORY
++        // (CUDA_ERROR_OUT_OF_MEMORY); the alignment rule used to answer INVALID_ARGUMENT.
++        let mut block = [0u8; PARAMS];
++        put(&mut block, 0, 0xc1d0_0001);
++        put(&mut block, 8, 0x1_c101);
++        put(&mut block, 24, 0x1800_0000);
++        put_quad(&mut block, 64, 0x40_0000);
++        put_quad(&mut block, 72, 0x40_0000);
++        let region = VideoRegion {
++            base: 0,
++            last: 0xff_ffff,
++        };
++        let full = |index: usize| {
++            (index == 0).then_some(Extent {
++                base: 0,
++                last: 0xff_ffff,
++            })
++        };
++        assert_eq!(video(&mut block, &region, &full), Err(status::NO_MEMORY));
++        // Enough free pages (4 MiB at 2 MiB) but no 4 MiB-aligned block: still refused.
++        let holes = |index: usize| match index {
++            0 => Some(Extent {
++                base: 0,
++                last: 0x1f_ffff,
++            }),
++            1 => Some(Extent {
++                base: 0x60_0000,
++                last: 0xff_ffff,
++            }),
++            _ => None,
++        };
++        assert_eq!(
++            video(&mut block, &region, &holes),
++            Err(status::INVALID_ARGUMENT)
++        );
++    }
++
+     #[test]
+     fn workload_video_request() {
+         // The first video memory request of the captured CUDA run.
+-- 
+2.56.1
+

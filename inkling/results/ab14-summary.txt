@@ -1,0 +1,7 @@
+== rr1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_DS_SPLIT=1 -e INK2_T1TTS=4)
+  rr1-r1 fresh write 22.6 read 26.9 draft 286/531
+  rr1-r2 fresh write 22.9 read 43.8 draft 348/648
+== rr0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_DS_SPLIT=1 -e INK2_T1TTS=3 -e INK2_T1TTR=0)
+  rr0-r1 fresh write 22.2 read 25.4 draft 309/593
+  rr0-r2 fresh write 22.6 read 44.0 draft 335/620
+ab14 DONE

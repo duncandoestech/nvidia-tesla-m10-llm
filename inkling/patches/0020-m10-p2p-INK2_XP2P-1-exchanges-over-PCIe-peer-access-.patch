@@ -1,0 +1,242 @@
+From b4893074515c07a0e4da96307df4f5f8bafaf9a7 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:51:39 -0600
+Subject: [PATCH 20/20] m10-p2p: INK2_XP2P=1, exchanges over PCIe peer access
+ (push)
+
+Every card gets an inbox in its own VRAM, allocated before the weights
+(nvidia_rs GM10x peer access reaches the first 256 MiB of a die). Each
+card writes its part and flag into its slot on every other card and polls
+only its own inbox. A first version that read the other dies VRAM hung:
+an idle die flag stayed invisible through BAR1. Not with INK2_XLL.
+Greedy text identical to INK2_XP2P=0 (200 tokens).
+---
+ ink2_kern.cuh | 52 ++++++++++++++++++++++++++++++++++---
+ ink2_v1.cu    | 72 ++++++++++++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 110 insertions(+), 14 deletions(-)
+
+diff --git a/ink2_kern.cuh b/ink2_kern.cuh
+index 825432f..dd4327f 100644
+--- a/ink2_kern.cuh
++++ b/ink2_kern.cuh
+@@ -39,6 +39,12 @@ struct XPeers {
+     float* buf[NC];
+     volatile unsigned* flag[NC];
+     unsigned long long* ll[NC];
++    // m10-p2p (INK2_XP2P=1, push): buf/flag above are this card's inbox in its own VRAM (slot o = card o's part); obuf/oflag are
++    // this card's slot in every other card's inbox, written over PCIe peer access. A die reading another die's VRAM through BAR1
++    // can see stale data (an idle die's flag stayed invisible), so every exchange is written to the reader and read locally.
++    float* obuf[NC];
++    volatile unsigned* oflag[NC];
++    int push;
+ };
+ constexpr int KC = 128;      // keys a block of the attention (k_attn_part)
+ 
+@@ -1321,6 +1327,19 @@ __global__ void k_xput2(const float* y, int n, float* out, volatile unsigned* fl
+     __syncthreads();
+     if (threadIdx.x == 0) *flag = seq;
+ }
++__global__ void k_xput2p(const float* y, int n, XPeers P, const unsigned* tok, unsigned i, int card) {   // m10-p2p: push
++    const unsigned seq = *tok * 128u + i + 1u;
++    for (int j = threadIdx.x; j < n; j += blockDim.x) {
++        const float v = y[j];
++        for (int o = 0; o < NC; ++o)
++            if (o != card) P.obuf[o][j] = v;
++    }
++    __threadfence_system();
++    __syncthreads();
++    if (threadIdx.x == 0)
++        for (int o = 0; o < NC; ++o)
++            if (o != card) *P.oflag[o] = seq;
++}
+ __global__ void k_xget2(float* y, int n, XPeers P, const unsigned* tok, unsigned i, int card) {   // m10-4x: every other card
+     const unsigned seq = *tok * 128u + i + 1u;
+     if (threadIdx.x == 0)
+@@ -1599,7 +1618,14 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
+                 v = y[i];
+             }
+             own[j] = v;
+-            if (NC > 1) out[i] = v;
++            if (NC > 1) {
++                if (XP.push) {   // m10-p2p
++                    for (int o = 0; o < NC; ++o)
++                        if (o != card) XP.obuf[o][i] = v;
++                } else {
++                    out[i] = v;
++                }
++            }
+         }
+     }
+     __shared__ __align__(16) float oth[NC > 1 ? (NC - 1) * N : 4];   // m10-4x: the other cards' parts, in card order
+@@ -1607,7 +1633,12 @@ __global__ void __launch_bounds__(1024) k_xchg_conv(const float* y, const float*
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        *XP.flag[card] = seq;
++        if (XP.push) {   // m10-p2p
++            for (int o = 0; o < NC; ++o)
++                if (o != card) *XP.oflag[o] = seq;
++        } else {
++            *XP.flag[card] = seq;
++        }
+         for (int o = 0; o < NC; ++o)
+             if (o != card)
+                 while (*XP.flag[o] < seq) {}
+@@ -2724,11 +2755,24 @@ __global__ void __launch_bounds__(1024) k_xchg_convT(const float* y, const float
+         return v;
+     };
+     if (NC > 1) {   // p30: one card (NC = 1) has nothing to exchange
+-    for (int e = threadIdx.x; e < T * N; e += 1024) out[e] = own(e);
++    for (int e = threadIdx.x; e < T * N; e += 1024) {
++        const float v = own(e);
++        if (XP.push) {   // m10-p2p
++            for (int o = 0; o < NC; ++o)
++                if (o != card) XP.obuf[o][e] = v;
++        } else {
++            out[e] = v;
++        }
++    }
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        *XP.flag[card] = seq;
++        if (XP.push) {   // m10-p2p
++            for (int o = 0; o < NC; ++o)
++                if (o != card) *XP.oflag[o] = seq;
++        } else {
++            *XP.flag[card] = seq;
++        }
+         for (int o = 0; o < NC; ++o)
+             if (o != card)
+                 while (*XP.flag[o] < seq) {}
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index e40826b..6040fa4 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -245,13 +245,26 @@ struct Xch {
+     float* buf[NC][2];
+     volatile unsigned* flag[NC];
+     unsigned long long* ll[NC][2] = {};   // p52: the 8-byte word buffers (INK2_XLL)
+-    XPeers peers(int par) const {   // m10-4x: every card's buffers of this parity
++    bool push = false;                    // m10-p2p (INK2_XP2P=1): inboxes in every card's VRAM
++    float* ib[NC][NC][2] = {};            // ib[d][o][par]: card o's part, in card d's VRAM
++    unsigned* ifl[NC] = {};               // ifl[d][16 * o]: card o's flag, in card d's VRAM
++    XPeers peers(int par, int card) const {   // m10-4x: every card's buffers of this parity (m10-p2p: as card `card` sees them)
+         XPeers P{};
+         for (int c = 0; c < NC; ++c) {
+             P.buf[c] = buf[c][par];
+             P.flag[c] = flag[c];
+             P.ll[c] = ll[c][par];
+         }
++        if (push) {
++            P.push = 1;
++            for (int o = 0; o < NC; ++o) {
++                if (o == card) continue;
++                P.buf[o] = ib[card][o][par];
++                P.flag[o] = ifl[card] + 16 * o;
++                P.obuf[o] = ib[o][card][par];
++                P.oflag[o] = ifl[o] + 16 * card;
++            }
++        }
+         return P;
+     }
+ };
+@@ -1147,8 +1160,46 @@ struct Engine {
+             cards[c].c = c;
+         }
+         const double t0 = now_s();
++        // m10-p2p (INK2_XP2P=1): every card's exchange buffers in its own VRAM, the others read them over PCIe peer access
++        // (GM10x peer access through the owner's BAR1 window in nvidia_rs reaches only the first 256 MiB of a die's VRAM:
++        // allocate before the weights)
++        const bool xp2p = NC > 1 && getenv("INK2_XP2P") && atoi(getenv("INK2_XP2P")) != 0;
++        if (xp2p) {
++            for (int c = 0; c < NC; ++c) {
++                CK(cudaSetDevice(c));
++                for (int p = 0; p < 2; ++p) {
++                    CK(cudaMalloc((void**) &X.buf[c][p], (size_t) MAXT * N * 4));
++                    CK(cudaMalloc((void**) &X.ll[c][p], (size_t) MAXT * N * 8));
++                    CK(cudaMemset(X.ll[c][p], 0, (size_t) MAXT * N * 8));
++                }
++                unsigned* f = nullptr;
++                CK(cudaMalloc((void**) &f, 64));
++                CK(cudaMemset(f, 0, 64));
++                X.flag[c] = f;
++                for (int o = 0; o < NC; ++o)
++                    for (int p = 0; p < 2 && o != c; ++p) CK(cudaMalloc((void**) &X.ib[c][o][p], (size_t) MAXT * N * 4));
++                CK(cudaMalloc((void**) &X.ifl[c], (size_t) 64 * NC));
++                CK(cudaMemset(X.ifl[c], 0, (size_t) 64 * NC));
++            }
++            if (getenv("INK2_XLL") && atoi(getenv("INK2_XLL")) != 0) throw std::runtime_error("INK2_XP2P: not with INK2_XLL");
++            X.push = true;
++            for (int c = 0; c < NC; ++c) {
++                CK(cudaSetDevice(c));
++                for (int o = 0; o < NC; ++o) {
++                    if (o == c) continue;
++                    int ok = 0;
++                    CK(cudaDeviceCanAccessPeer(&ok, c, o));
++                    if (!ok) throw std::runtime_error("INK2_XP2P: no peer access " + std::to_string(c) + "->" + std::to_string(o));
++                    const cudaError_t e = cudaDeviceEnablePeerAccess(o, 0);
++                    if (e == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
++                    else CK(e);
++                }
++                CK(cudaDeviceSynchronize());
++            }
++            fprintf(stderr, "[ink2] INK2_XP2P: exchange inboxes in every card's VRAM (push), peer access on\n");
++        }
+         each_card([&](int c) { load_card(cards[c]); });
+-        for (int c = 0; c < NC; ++c) {
++        for (int c = 0; c < NC && !xp2p; ++c) {
+             for (int p = 0; p < 2; ++p) CK(cudaHostAlloc((void**) &X.buf[c][p], (size_t) MAXT * N * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+             unsigned* f = nullptr;
+             CK(cudaHostAlloc((void**) &f, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+@@ -1387,8 +1438,9 @@ struct Engine {
+         if (NC == 1) return;   // p30
+         const unsigned i = K.xidx++;
+         const int par = i & 1, c = K.c;
+-        k_xput2<<<1, 1024, 0, K.st>>>(y, n, X.buf[c][par], X.flag[c], K.dtok, i);
+-        k_xget2<<<1, 1024, 0, K.st>>>(y, n, X.peers(par), K.dtok, i, c);   // m10-4x
++        if (X.push) k_xput2p<<<1, 1024, 0, K.st>>>(y, n, X.peers(par, c), K.dtok, i, c);   // m10-p2p
++        else k_xput2<<<1, 1024, 0, K.st>>>(y, n, X.buf[c][par], X.flag[c], K.dtok, i);
++        k_xget2<<<1, 1024, 0, K.st>>>(y, n, X.peers(par, K.c), K.dtok, i, c);   // m10-4x
+     }
+     void control(Card& K, const LW& L, int j, const float* x, const float* m, float* out, int T) {
+         if (fuse && !stare && !dumping) {   // p4e: the rms of x and m inside the down projection (p6b: T rows)
+@@ -1736,14 +1788,14 @@ struct Engine {
+             const unsigned xi = K.xidx++;
+             const int par = xi & 1;
+             if (T > 1)
+-                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi,
++                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par, K.c), K.dtok, xi,
+                                                    c, K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
+                                                    ip % BLK == 0 ? K.B[K.nb++] : nullptr, hk ? hk + (size_t) 2 * MAXT * KVC : nullptr, T, K.F2);
+             else if (xll && NC > 1)   // p52
+-                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi, c, K.sa[slot], L.a_pconv,
++                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par, K.c), K.dtok, xi, c, K.sa[slot], L.a_pconv,
+                                                      1.0f / sqrtf(NCONV + 1.0f), K.cur, ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+             else
+-            k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par), K.dtok, xi, c,
++            k_xchg_conv<<<1, 1024, 0, K.st>>>(K.ab, nullptr, nullptr, X.peers(par, K.c), K.dtok, xi, c,
+                                               K.sa[slot], L.a_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur,
+                                               ip % BLK == 0 ? K.B[K.nb++] : nullptr);
+         } else {
+@@ -1885,14 +1937,14 @@ struct Engine {
+             const int par = xi & 1;
+             if (T > 1) k_moe_sum<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.EY, K.topw, K.MO, T);   // p6e: the experts' sum in parallel
+             if (T > 1)
+-                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.MO, nullptr, nullptr, X.peers(par), K.dtok, xi,
++                k_xchg_convT<<<1, 1024, 0, K.st>>>(K.MO, nullptr, nullptr, X.peers(par, K.c), K.dtok, xi,
+                                                    c, K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr,
+                                                    hk ? hk + (size_t) 2 * MAXT * KVC + (size_t) MAXT * N : nullptr, T, K.F2);
+             else if (xll && NC > 1)   // p52
+-                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par), K.dtok, xi, c, K.sf[slot], L.f_pconv,
++                k_xchg_conv_ll<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par, K.c), K.dtok, xi, c, K.sf[slot], L.f_pconv,
+                                                      1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
+             else
+-            k_xchg_conv<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par), K.dtok, xi, c,
++            k_xchg_conv<<<1, 1024, 0, K.st>>>(nullptr, K.EY, K.topw, X.peers(par, K.c), K.dtok, xi, c,
+                                               K.sf[slot], L.f_pconv, 1.0f / sqrtf(NCONV + 1.0f), K.cur, nullptr);
+         } else {
+             k_moe_sum<<<(T_N + 255) / 256, 256, 0, K.st>>>(K.EY, K.topw, K.MO, T);
+-- 
+2.56.1
+

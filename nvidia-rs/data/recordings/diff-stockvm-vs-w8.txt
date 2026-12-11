@@ -1,0 +1,486 @@
+class list (0x800292): stock 91 classes, nvdriver 97 classes
+  only stock   : 0xa06f 0xa0b0 0xc0b7
+  only nvdriver: 0x503b 0x503c 0xb6b9 0xc076 0xc365 0xc3b0 0xc3b7 0xc3e0 0xc3e1
+
+per-call differences (nvdriver order; status, then params out):
+  #   4 CTRL 0x00000101 (stock #4):
+      pout differs at word(s) [2, 4, 6, 8, 9] of 10
+          w2: stock=60eb7cc2 nvdriver=50534c92
+          w4: stock=10eb7cc2 nvdriver=00534c92
+          w6: stock=c0ea7cc2 nvdriver=b0524c92
+          w8: stock=838d5402 nvdriver=53e74a02
+          w9: stock=838d5402 nvdriver=53e74a02
+  #   9 CTRL 0x00000d04 (stock #9):
+      pout differs at word(s) [0] of 3
+          w0: stock=0300d0c1 nvdriver=0100d0c1
+  #  10 CTRL 0x00000d04 (stock #10):
+      pout differs at word(s) [0] of 3
+          w0: stock=0300d0c1 nvdriver=0100d0c1
+  #  12 CTRL 0x000001f0 (stock #12):
+      pout differs at word(s) [0] of 1
+          w0: stock=09000000 nvdriver=01000000
+  #  18 CTRL 0x00000205 (stock #18):
+      pout differs at word(s) [1, 4] of 8
+          w1: stock=10000000 nvdriver=00000000
+          w4: stock=01000000 nvdriver=00000000
+  #  21 CTRL 0x00000202 (stock #21):
+      pout differs at word(s) [1, 6] of 10
+          w1: stock=10000000 nvdriver=00000000
+          w6: stock=01000000 nvdriver=00000000
+  #  24 CTRL 0x00000205 (stock #24):
+      pout differs at word(s) [1, 4] of 8
+          w1: stock=10000000 nvdriver=00000000
+          w4: stock=01000000 nvdriver=00000000
+  #  27 CTRL 0x00800292 (stock #27):
+      pout differs at word(s) [0, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66]... of 201
+          w0: stock=5b000000 nvdriver=61000000
+          w56: stock=67900000 nvdriver=65c30000
+          w57: stock=2d900000 nvdriver=67900000
+          w58: stock=f1900000 nvdriver=2d900000
+          w59: stock=4c840000 nvdriver=f1900000
+          w60: stock=72900000 nvdriver=4c840000
+          w61: stock=ec900000 nvdriver=72900000
+          w62: stock=7f900000 nvdriver=ec900000
+  #  29 CTRL 0x00000202 (stock #29):
+      pout differs at word(s) [1, 6] of 10
+          w1: stock=11000000 nvdriver=00000000
+          w6: stock=01000000 nvdriver=00000000
+  #  31 CTRL 0x00000202 (stock #31):
+      pout differs at word(s) [1, 6] of 10
+          w1: stock=11000000 nvdriver=00000000
+          w6: stock=01000000 nvdriver=00000000
+  #  35 CTRL 0x20801303 (stock #35):
+      pout differs at word(s) [2] of 256
+          w2: stock=00008000 nvdriver=00004000
+  #  37 CTRL 0x2080014a (stock #37):
+      pout differs at word(s) [3, 4, 5, 6] of 67
+          w3: stock=3608338d nvdriver=ee208c45
+          w4: stock=4a39cceb nvdriver=7cc01300
+          w5: stock=22a203c8 nvdriver=5353564e
+          w6: stock=b2c8449a nvdriver=2642147a
+  #  38 CTRL 0x00800289 (stock #38):
+      pout differs at word(s) [0] of 2
+          w0: stock=01000000 nvdriver=00000000
+  #  40 CTRL 0x20801303 (stock #40):
+      pout differs at word(s) [2, 4] of 256
+          w2: stock=c0e27e00 nvdriver=80b83b00
+          w4: stock=c0e27e00 nvdriver=80b83b00
+  #  41 CTRL 0x20800102 (stock #41):
+      pout differs at word(s) [2] of 141
+          w2: stock=00000000 nvdriver=01000000
+  #  42 CTRL 0x20801701 (stock #42):
+      pout differs at word(s) [3] of 4
+          w3: stock=02000000 nvdriver=00000000
+  #  45 CTRL 0x20801823 (stock #45):
+      pout differs at word(s) [10, 12] of 105
+          w10: stock=03414511 nvdriver=03414504
+          w12: stock=04063000 nvdriver=03397a05
+  #  48 CTRL 0x2080012f (stock #48):
+      status stock=86 nvdriver=0
+  #  49 CTRL 0x20801303 (stock #49):
+      pout differs at word(s) [2, 4, 6, 10, 14] of 256
+          w2: stock=80000000 nvdriver=00100000
+          w4: stock=02000000 nvdriver=08000000
+          w6: stock=00002000 nvdriver=00006000
+          w10: stock=08000000 nvdriver=0f000000
+          w14: stock=00008000 nvdriver=00004000
+  #  50 CTRL 0x20800170 (stock #50):
+      pout differs at word(s) [0, 3, 4, 5, 6, 7, 8, 9, 10] of 85
+          w0: stock=07000000 nvdriver=0a000000
+          w3: stock=0b000000 nvdriver=0a000000
+          w4: stock=13000000 nvdriver=0b000000
+          w5: stock=1b000000 nvdriver=13000000
+          w6: stock=22000000 nvdriver=1b000000
+          w7: stock=26000000 nvdriver=1c000000
+          w8: stock=00000000 nvdriver=1d000000
+          w9: stock=00000000 nvdriver=22000000
+  #  53 CTRL 0x20801201 (stock #53):
+      pout differs at word(s) [2] of 8
+          w2: stock=b0ce7cc2 nvdriver=a0364c92
+  #  56 CTRL 0x20801227 (stock #56):
+      pout differs at word(s) [3, 5] of 12
+          w3: stock=00080010 nvdriver=01080010
+          w5: stock=1c800000 nvdriver=04800000
+  #  57 CTRL 0x20802a0a (stock #57):
+      pout differs at word(s) [0, 1, 32] of 34
+          w0: stock=60030000 nvdriver=e101e403
+          w1: stock=61030000 nvdriver=e8030000
+          w32: stock=05000000 nvdriver=07000000
+  #  61 CTRL 0x20801303 (stock #61):
+      pout differs at word(s) [2, 4, 6] of 256
+          w2: stock=03000000 nvdriver=ff000000
+          w4: stock=02000000 nvdriver=10000000
+          w6: stock=08000000 nvdriver=40000000
+  #  65 CTRL 0x20800111 (stock #65):
+      pout differs at word(s) [1, 2] of 16
+          w1: stock=37474c2d nvdriver=78000000
+          w2: stock=41000000 nvdriver=00000000
+  #  66 CTRL 0x20800110 (stock #66):
+      pout differs at word(s) [1, 2, 3, 4, 5] of 33
+          w1: stock=5465736c nvdriver=4e564944
+          w2: stock=61204d31 nvdriver=4941204d
+          w3: stock=30000000 nvdriver=61787765
+          w4: stock=00000000 nvdriver=6c6c2047
+          w5: stock=00000000 nvdriver=4d313078
+  #  67 CTRL 0x2080014a (stock #67):
+      pout differs at word(s) [3, 4, 5, 6] of 67
+          w3: stock=3608338d nvdriver=ee208c45
+          w4: stock=4a39cceb nvdriver=7cc01300
+          w5: stock=22a203c8 nvdriver=5353564e
+          w6: stock=b2c8449a nvdriver=2642147a
+  #  69 CTRL 0x20808159 (stock #69):
+      pout differs at word(s) [2, 4] of 83
+          w2: stock=01000000 nvdriver=00000000
+          w4: stock=01000000 nvdriver=00000000
+  #  76 CTRL 0x20803002 (stock #76):
+      pout differs at word(s) [0, 2, 4, 9, 11, 12, 38, 46, 48, 50, 52, 61]... of 256
+          w0: stock=00000000 nvdriver=3f000000
+          w2: stock=00000000 nvdriver=01000000
+          w4: stock=00000000 nvdriver=3f000000
+          w9: stock=00000000 nvdriver=01080000
+          w11: stock=00000000 nvdriver=03030002
+          w12: stock=00000000 nvdriver=02020000
+          w38: stock=00000000 nvdriver=ff000000
+          w46: stock=00000000 nvdriver=01000000
+  #  78 ALLOC 0x503c (stock #78):
+      status stock=86 nvdriver=0
+  #  79 CTRL 0x503c0102: not in stock run (status 0)
+  #  80 CTRL 0x20800110 (stock #80):
+      pout differs at word(s) [1, 2, 3, 4, 5] of 33
+          w1: stock=5465736c nvdriver=4e564944
+          w2: stock=61204d31 nvdriver=4941204d
+          w3: stock=30000000 nvdriver=61787765
+          w4: stock=00000000 nvdriver=6c6c2047
+          w5: stock=00000000 nvdriver=4d313078
+  #  93 CTRL 0x00000d01 (stock #93):
+      pout differs at word(s) [0] of 3
+          w0: stock=1600005c nvdriver=1700005c
+  #  96 CTRL 0x00000d01 (stock #96):
+      pout differs at word(s) [0] of 3
+          w0: stock=1700005c nvdriver=1800005c
+  #  99 CTRL 0x00000d01 (stock #99):
+      pout differs at word(s) [0] of 3
+          w0: stock=1800005c nvdriver=1900005c
+  # 102 CTRL 0x0080170d (stock #102):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=9880ceb8 nvdriver=9840bdd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 103 CTRL 0x00000d01 (stock #103):
+      pout differs at word(s) [0] of 3
+          w0: stock=1900005c nvdriver=1a00005c
+  # 107 CTRL 0x906f0101 (stock #107):
+      pout differs at word(s) [0] of 4
+          w0: stock=1a00005c nvdriver=1b00005c
+  # 109 CTRL 0x906f0101 (stock #109):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=1b00005c nvdriver=1c00005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 110 CTRL 0x20801218 (stock #110):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=1900005c nvdriver=1a00005c
+          w2: stock=00203000 nvdriver=00201800
+  # 112 CTRL 0x00000d01 (stock #112):
+      pout differs at word(s) [0] of 3
+          w0: stock=1c00005c nvdriver=1d00005c
+  # 115 CTRL 0x00000d01 (stock #115):
+      pout differs at word(s) [0] of 3
+          w0: stock=1d00005c nvdriver=1e00005c
+  # 118 CTRL 0x0080170d (stock #118):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=b016cfb8 nvdriver=b0d6bdd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 119 CTRL 0x00000d01 (stock #119):
+      pout differs at word(s) [0] of 3
+          w0: stock=1e00005c nvdriver=1f00005c
+  # 123 CTRL 0x906f0101 (stock #123):
+      pout differs at word(s) [0] of 4
+          w0: stock=1f00005c nvdriver=2000005c
+  # 125 CTRL 0x906f0101 (stock #125):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=2000005c nvdriver=2100005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 126 CTRL 0x20801218 (stock #126):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=1e00005c nvdriver=1f00005c
+          w2: stock=00203000 nvdriver=00201800
+  # 128 CTRL 0x00000d01 (stock #128):
+      pout differs at word(s) [0] of 3
+          w0: stock=2100005c nvdriver=2200005c
+  # 131 CTRL 0x0080170d (stock #131):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=c8accfb8 nvdriver=c86cbed0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 132 CTRL 0x00000d01 (stock #132):
+      pout differs at word(s) [0] of 3
+          w0: stock=2200005c nvdriver=2300005c
+  # 136 CTRL 0x906f0101 (stock #136):
+      pout differs at word(s) [0] of 4
+          w0: stock=2300005c nvdriver=2400005c
+  # 138 CTRL 0x906f0101 (stock #138):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=2400005c nvdriver=2500005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 139 CTRL 0x20801218 (stock #139):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=2200005c nvdriver=2300005c
+          w2: stock=00203000 nvdriver=00201800
+  # 141 CTRL 0x00000d01 (stock #141):
+      pout differs at word(s) [0] of 3
+          w0: stock=2500005c nvdriver=2600005c
+  # 144 CTRL 0x0080170d (stock #144):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=e042d0b8 nvdriver=e002bfd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 145 CTRL 0x00000d01 (stock #145):
+      pout differs at word(s) [0] of 3
+          w0: stock=2600005c nvdriver=2700005c
+  # 149 CTRL 0x906f0101 (stock #149):
+      pout differs at word(s) [0] of 4
+          w0: stock=2700005c nvdriver=2800005c
+  # 151 CTRL 0x906f0101 (stock #151):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=2800005c nvdriver=2900005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 152 CTRL 0x20801218 (stock #152):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=2600005c nvdriver=2700005c
+          w2: stock=00203000 nvdriver=00201800
+  # 154 CTRL 0x00000d01 (stock #154):
+      pout differs at word(s) [0] of 3
+          w0: stock=2900005c nvdriver=2a00005c
+  # 157 CTRL 0x0080170d (stock #157):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=f8d8d0b8 nvdriver=f898bfd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 158 CTRL 0x00000d01 (stock #158):
+      pout differs at word(s) [0] of 3
+          w0: stock=2a00005c nvdriver=2b00005c
+  # 162 CTRL 0x906f0101 (stock #162):
+      pout differs at word(s) [0] of 4
+          w0: stock=2b00005c nvdriver=2c00005c
+  # 164 CTRL 0x906f0101 (stock #164):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=2c00005c nvdriver=2d00005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 165 CTRL 0x20801218 (stock #165):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=2a00005c nvdriver=2b00005c
+          w2: stock=00203000 nvdriver=00201800
+  # 167 CTRL 0x00000d01 (stock #167):
+      pout differs at word(s) [0] of 3
+          w0: stock=2d00005c nvdriver=2e00005c
+  # 170 CTRL 0x0080170d (stock #170):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=106fd1b8 nvdriver=102fc0d0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 171 CTRL 0x00000d01 (stock #171):
+      pout differs at word(s) [0] of 3
+          w0: stock=2e00005c nvdriver=2f00005c
+  # 175 CTRL 0x906f0101 (stock #175):
+      pout differs at word(s) [0] of 4
+          w0: stock=2f00005c nvdriver=3000005c
+  # 177 CTRL 0x906f0101 (stock #177):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=3000005c nvdriver=3100005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 178 CTRL 0x20801218 (stock #178):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=2e00005c nvdriver=2f00005c
+          w2: stock=00203000 nvdriver=00201800
+  # 180 CTRL 0x00000d01 (stock #180):
+      pout differs at word(s) [0] of 3
+          w0: stock=3100005c nvdriver=3200005c
+  # 183 CTRL 0x0080170d (stock #183):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=2805d2b8 nvdriver=28c5c0d0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 184 CTRL 0x00000d01 (stock #184):
+      pout differs at word(s) [0] of 3
+          w0: stock=3200005c nvdriver=3300005c
+  # 188 CTRL 0x906f0101 (stock #188):
+      pout differs at word(s) [0] of 4
+          w0: stock=3300005c nvdriver=3400005c
+  # 190 CTRL 0x906f0101 (stock #190):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=3400005c nvdriver=3500005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 191 CTRL 0x20801218 (stock #191):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=3200005c nvdriver=3300005c
+          w2: stock=00203000 nvdriver=00201800
+  # 193 CTRL 0x00000d01 (stock #193):
+      pout differs at word(s) [0] of 3
+          w0: stock=3500005c nvdriver=3600005c
+  # 196 CTRL 0x0080170d (stock #196):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=409bd2b8 nvdriver=405bc1d0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 197 CTRL 0x00000d01 (stock #197):
+      pout differs at word(s) [0] of 3
+          w0: stock=3600005c nvdriver=3700005c
+  # 201 CTRL 0x906f0101 (stock #201):
+      pout differs at word(s) [0] of 4
+          w0: stock=3700005c nvdriver=3800005c
+  # 203 CTRL 0x906f0101 (stock #203):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=3800005c nvdriver=3900005c
+          w3: stock=0b000000 nvdriver=09000000
+  # 204 CTRL 0x20801218 (stock #204):
+      pout differs at word(s) [0, 2] of 4
+          w0: stock=3600005c nvdriver=3700005c
+          w2: stock=00203000 nvdriver=00201800
+  # 210 CTRL 0x00000d01 (stock #210):
+      pout differs at word(s) [0] of 3
+          w0: stock=3a00005c nvdriver=3b00005c
+  # 213 CTRL 0x0080170d (stock #213):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=98a0cbb8 nvdriver=9860bad0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 214 CTRL 0x00000d01 (stock #214):
+      pout differs at word(s) [0] of 3
+          w0: stock=3b00005c nvdriver=3c00005c
+  # 218 CTRL 0x906f0101 (stock #218):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=3c00005c nvdriver=3d00005c
+          w3: stock=09000000 nvdriver=0a000000
+  # 220 CTRL 0x00000d01 (stock #220):
+      pout differs at word(s) [0] of 3
+          w0: stock=3d00005c nvdriver=3e00005c
+  # 223 CTRL 0x0080170d (stock #223):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=b036ccb8 nvdriver=b0f6bad0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 224 CTRL 0x00000d01 (stock #224):
+      pout differs at word(s) [0] of 3
+          w0: stock=3e00005c nvdriver=3f00005c
+  # 228 CTRL 0x906f0101 (stock #228):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=3f00005c nvdriver=4000005c
+          w3: stock=09000000 nvdriver=0a000000
+  # 230 CTRL 0x00000d01 (stock #230):
+      pout differs at word(s) [0] of 3
+          w0: stock=4000005c nvdriver=4100005c
+  # 233 CTRL 0x0080170d (stock #233):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=c8ccccb8 nvdriver=c88cbbd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 234 CTRL 0x00000d01 (stock #234):
+      pout differs at word(s) [0] of 3
+          w0: stock=4100005c nvdriver=4200005c
+  # 238 CTRL 0x906f0101 (stock #238):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=4200005c nvdriver=4300005c
+          w3: stock=09000000 nvdriver=0a000000
+  # 240 CTRL 0x00000d01 (stock #240):
+      pout differs at word(s) [0] of 3
+          w0: stock=4300005c nvdriver=4400005c
+  # 243 CTRL 0x0080170d (stock #243):
+      pout differs at word(s) [2, 4, 5] of 6
+          w2: stock=dcdf7cc2 nvdriver=cc474c92
+          w4: stock=e062cdb8 nvdriver=e022bcd0
+          w5: stock=307f0000 nvdriver=947f0000
+  # 244 CTRL 0x00000d01 (stock #244):
+      pout differs at word(s) [0] of 3
+          w0: stock=4400005c nvdriver=4500005c
+  # 248 CTRL 0x906f0101 (stock #248):
+      pout differs at word(s) [0, 3] of 4
+          w0: stock=4500005c nvdriver=4600005c
+          w3: stock=09000000 nvdriver=0a000000
+  # 250 ESC 0x4f: not in stock run (status None)
+  # 251 ESC 0x29: not in stock run (status None)
+  # 252 ESC 0x4f: not in stock run (status None)
+  # 253 ESC 0x29: not in stock run (status None)
+  # 254 ESC 0x29: not in stock run (status None)
+  # 255 ESC 0x4f: not in stock run (status None)
+  # 256 ESC 0x29: not in stock run (status None)
+  # 257 ESC 0x4f: not in stock run (status None)
+  # 258 ESC 0x29: not in stock run (status None)
+  # 259 ESC 0x29: not in stock run (status None)
+  # 260 ESC 0x4f: not in stock run (status None)
+  # 261 ESC 0x29: not in stock run (status None)
+  # 262 ESC 0x4f: not in stock run (status None)
+  # 263 ESC 0x29: not in stock run (status None)
+  # 264 ESC 0x29: not in stock run (status None)
+  # 265 ESC 0x4f: not in stock run (status None)
+  # 266 ESC 0x29: not in stock run (status None)
+  # 267 ESC 0x4f: not in stock run (status None)
+  # 268 ESC 0x29: not in stock run (status None)
+  # 269 ESC 0x29: not in stock run (status None)
+  # 270 ESC 0xcf: not in stock run (status None)
+  # 271 ESC 0x29: not in stock run (status None)
+  # 272 ESC 0x29: not in stock run (status None)
+  # 273 ESC 0x4f: not in stock run (status None)
+  # 274 ESC 0x29: not in stock run (status None)
+  # 275 ESC 0x4f: not in stock run (status None)
+  # 276 ESC 0x29: not in stock run (status None)
+  # 277 ESC 0x29: not in stock run (status None)
+  # 278 ESC 0x29: not in stock run (status None)
+  # 279 ESC 0x4f: not in stock run (status None)
+  # 280 ESC 0x29: not in stock run (status None)
+  # 281 ESC 0x4f: not in stock run (status None)
+  # 282 ESC 0x29: not in stock run (status None)
+  # 283 ESC 0x29: not in stock run (status None)
+  # 284 ESC 0x29: not in stock run (status None)
+  # 285 ESC 0x4f: not in stock run (status None)
+  # 286 ESC 0x29: not in stock run (status None)
+  # 287 ESC 0x4f: not in stock run (status None)
+  # 288 ESC 0x29: not in stock run (status None)
+  # 289 ESC 0x29: not in stock run (status None)
+  # 290 ESC 0x29: not in stock run (status None)
+  # 291 ESC 0x4f: not in stock run (status None)
+  # 292 ESC 0x29: not in stock run (status None)
+  # 293 ESC 0x4f: not in stock run (status None)
+  # 294 ESC 0x29: not in stock run (status None)
+  # 295 ESC 0x29: not in stock run (status None)
+  # 296 ESC 0x29: not in stock run (status None)
+  # 297 ESC 0x4f: not in stock run (status None)
+  # 298 ESC 0x29: not in stock run (status None)
+  # 299 ESC 0x4f: not in stock run (status None)
+  # 300 ESC 0x29: not in stock run (status None)
+  # 301 ESC 0x29: not in stock run (status None)
+  # 302 ESC 0x29: not in stock run (status None)
+  # 303 ESC 0x4f: not in stock run (status None)
+  # 304 ESC 0x29: not in stock run (status None)
+  # 305 ESC 0x4f: not in stock run (status None)
+  # 306 ESC 0x29: not in stock run (status None)
+  # 307 ESC 0x29: not in stock run (status None)
+  # 308 ESC 0x29: not in stock run (status None)
+  # 309 ESC 0x4f: not in stock run (status None)
+  # 310 ESC 0x29: not in stock run (status None)
+  # 311 ESC 0x4f: not in stock run (status None)
+  # 312 ESC 0x29: not in stock run (status None)
+  # 313 ESC 0x29: not in stock run (status None)
+  # 314 ESC 0x29: not in stock run (status None)
+  # 315 ESC 0x4f: not in stock run (status None)
+  # 316 ESC 0x29: not in stock run (status None)
+  # 317 ESC 0x4f: not in stock run (status None)
+  # 318 ESC 0x29: not in stock run (status None)
+  # 319 ESC 0x4f: not in stock run (status None)
+  # 320 ESC 0x29: not in stock run (status None)
+  # 321 ESC 0x4f: not in stock run (status None)
+  # 322 ESC 0x29: not in stock run (status None)
+  # 323 ESC 0x29: not in stock run (status None)
+  # 324 ESC 0x29: not in stock run (status None)
+  # 325 ESC 0x29: not in stock run (status None)
+  # 326 ESC 0x29: not in stock run (status None)
+  # 327 ESC 0x29: not in stock run (status None)
+  # 328 ESC 0x29: not in stock run (status None)
+  # 329 ESC 0x29: not in stock run (status None)
+  # 330 ESC 0x29: not in stock run (status None)
+  # 331 ESC 0x29: not in stock run (status None)
+  # 332 ESC 0x4f: not in stock run (status None)
+  # 333 ESC 0x29: not in stock run (status None)
+  # 334 CTRL 0x20800146: not in stock run (status 0)
+
+98 differing calls

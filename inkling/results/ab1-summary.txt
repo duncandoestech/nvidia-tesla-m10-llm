@@ -1,0 +1,25 @@
+== ab-base ()
+  ab-base-r1 fresh write 17.6 draft 515/712
+  ab-base-r2 fresh write 17.7 draft 459/628
+PROF T=1 steps 599 gpu 46.385 ms/step, before-step gap 35.426 ms | embed 0.035 | mix+ctl 5.891 | norms 0.643 | qkv 5.959 | post/kv 0.487 | attn 2.052 | wo 2.973 | xchg1 1.845 | router 5.915 | gate_up 8.491 | situ 0.396 | down 5.824 | xchg2 1.887 | dsfeat 0.106
+PROF T=2-4 steps 529 gpu 82.844 ms/step, before-step gap 28.902 ms | embed 0.031 | mix+ctl 8.956 | norms 0.659 | qkv 10.758 | post/kv 0.751 | attn 3.138 | wo 6.197 | xchg1 3.564 | router 7.865 | gate_up 19.283 | situ 0.418 | down 12.134 | xchg2 4.186 | dsfeat 
+PROF T=5-16 steps 72 gpu 179.478 ms/step, before-step gap 25.573 ms | embed 0.042 | mix+ctl 17.619 | norms 0.716 | qkv 26.391 | post/kv 0.805 | attn 4.890 | wo 12.543 | xchg1 7.144 | router 13.389 | gate_up 47.751 | situ 0.549 | down 29.455 | xchg2 8.189 | dsf
+== ab-dspark (-e INK2_DRAFTER=dspark)
+  ab-dspark-r1 fresh write 18.3 draft 369/680
+  ab-dspark-r2 fresh write 18.4 draft 315/557
+PROF T=1 steps 616 gpu 45.362 ms/step, before-step gap 17.844 ms | embed 0.032 | mix+ctl 5.896 | norms 0.643 | qkv 5.978 | post/kv 0.489 | attn 2.091 | wo 2.958 | xchg1 1.828 | router 5.941 | gate_up 8.493 | situ 0.400 | down 5.809 | xchg2 1.865 | dsfeat 0.106
+PROF T=2-4 steps 573 gpu 83.741 ms/step, before-step gap 15.097 ms | embed 0.031 | mix+ctl 9.168 | norms 0.659 | qkv 11.234 | post/kv 0.755 | attn 2.987 | wo 6.305 | xchg1 3.571 | router 8.058 | gate_up 19.830 | situ 0.426 | down 12.466 | xchg2 4.193 | dsfeat 
+PROF T=5-16 steps 11 gpu 225.458 ms/step, before-step gap 0.077 ms | embed 0.049 | mix+ctl 20.824 | norms 0.761 | qkv 38.726 | post/kv 0.852 | attn 3.855 | wo 20.064 | xchg1 8.634 | router 15.424 | gate_up 57.989 | situ 0.597 | down 35.664 | xchg2 9.570 | dsfe
+== ab-fuse15 (-e INK2_FUSE2=15)
+  ab-fuse15-r1 fresh write 17.9 draft 544/747
+  ab-fuse15-r2 fresh write 17.7 draft 433/612
+PROF T=1 steps 572 gpu 46.277 ms/step, before-step gap 35.835 ms | embed 0.035 | mix+ctl 5.393 | norms 0.641 | qkv 5.990 | post/kv 0.496 | attn 2.139 | wo 2.965 | xchg1 1.809 | router 6.204 | gate_up 8.490 | situ 0.395 | down 5.813 | xchg2 1.922 | dsfeat 0.106
+PROF T=2-4 steps 538 gpu 83.971 ms/step, before-step gap 28.639 ms | embed 0.032 | mix+ctl 8.555 | norms 0.657 | qkv 10.936 | post/kv 0.756 | attn 3.146 | wo 6.214 | xchg1 3.564 | router 8.862 | gate_up 19.414 | situ 0.421 | down 12.195 | xchg2 4.316 | dsfeat 
+PROF T=5-16 steps 90 gpu 179.422 ms/step, before-step gap 25.803 ms | embed 0.043 | mix+ctl 17.011 | norms 0.712 | qkv 26.151 | post/kv 0.806 | attn 5.396 | wo 12.162 | xchg1 7.003 | router 15.814 | gate_up 46.830 | situ 0.548 | down 28.895 | xchg2 8.295 | dsf
+== ab-rows4 (-e INK2_D2_ROWS=4)
+  ab-rows4-r1 fresh write 17.3 draft 435/601
+  ab-rows4-r2 fresh write 17.6 draft 498/716
+PROF T=1 steps 617 gpu 46.330 ms/step, before-step gap 35.161 ms | embed 0.035 | mix+ctl 5.828 | norms 0.643 | qkv 5.961 | post/kv 0.488 | attn 2.097 | wo 2.948 | xchg1 1.819 | router 5.918 | gate_up 8.499 | situ 0.398 | down 5.819 | xchg2 1.896 | dsfeat 0.107
+PROF T=2-4 steps 510 gpu 81.679 ms/step, before-step gap 28.681 ms | embed 0.031 | mix+ctl 8.778 | norms 0.654 | qkv 10.593 | post/kv 0.754 | attn 3.021 | wo 6.110 | xchg1 3.570 | router 7.812 | gate_up 18.976 | situ 0.419 | down 11.942 | xchg2 4.187 | dsfeat 
+PROF T=5-16 steps 73 gpu 180.610 ms/step, before-step gap 25.904 ms | embed 0.042 | mix+ctl 17.701 | norms 0.716 | qkv 26.516 | post/kv 0.807 | attn 4.941 | wo 12.597 | xchg1 7.251 | router 13.489 | gate_up 48.074 | situ 0.551 | down 29.630 | xchg2 8.291 | dsf
+AB1 DONE

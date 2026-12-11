@@ -1,0 +1,53 @@
+From 5dc37d22e3017bd6427758fd4693d42401551e29 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:42:50 -0600
+Subject: [PATCH 05/20] INK2_PROF: DSpark block and step times
+
+---
+ ink2_v1.cu | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 87eece0..01e0e75 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -55,7 +55,8 @@ static std::vector<std::pair<cudaEvent_t, int>> g_pev;
+ static std::vector<cudaEvent_t> g_pfree;
+ static double g_pacc[4][24], g_pgpu[4], g_phost[4], g_plast = 0;
+ static long g_psteps[4], g_pall = 0;
+-static double g_pdraft = 0;
++static double g_pdraft = 0, g_pdsb = 0, g_pdss = 0;
++static long g_pdsn = 0, g_pdsr = 0;
+ static long g_pndraft = 0;
+ static const char* g_pname[24] = {"-", "embed", "mix+ctl", "norms", "qkv", "post/kv", "attn", "wo", "xchg1", "router",
+                                   "gate_up", "situ", "down", "xchg2", "dsfeat", "final+d2in", "head", "softcap/amax", "tail", "ffn-mix", "ffn-ctl+norm", "router-mat", "attn-mix", ""};
+@@ -81,7 +82,9 @@ static void prof_step(int T, double t_start) {
+     g_psteps[b]++;
+     if (++g_pall % 400) return;
+     static const char* bn[4] = {"T=1", "T=2-4", "T=5-16", "T>16"};
+-    if (g_pndraft) std::fprintf(stderr, "PROF drafter calls %ld, %.3f ms a call\n", g_pndraft, g_pdraft / g_pndraft);
++    if (g_pndraft) std::fprintf(stderr, "PROF drafter calls %ld, %.3f ms a call; DSpark block %.3f ms (%.1f rows), %.2f steps a call at %.3f ms\n",
++                                g_pndraft, g_pdraft / g_pndraft, g_pdsb / g_pndraft, (double) g_pdsr / g_pndraft, (double) g_pdsn / g_pndraft,
++                                g_pdsn ? g_pdss / g_pdsn : 0.0);
+     for (int k = 0; k < 4; ++k) {
+         if (!g_psteps[k]) continue;
+         const double n = g_psteps[k];
+@@ -2057,11 +2060,15 @@ struct Engine {
+         const int P = n_past;
+         static const int rows_env = getenv("INK2_DS_ROWS") ? atoi(getenv("INK2_DS_ROWS")) : 1;   // p10: k + 1 rows (21. 11.: drafter 4.9 -> 3.2 ms a round, same acceptance); 0 = the block of DBLK
+         const int R = rows_env > 0 ? std::min(DBLK, std::max(k + 1, rows_env)) : DBLK;
++        const double tb0 = now_s();   // m10-opt: INK2_PROF block / step times
+         both([&](int c) { ds_block(c, 0, P, R); });
++        g_pdsb += (now_s() - tb0) * 1e3, g_pdsr += R;
+         int prev = anchor;
+         for (int i = 1; i <= k; ++i) {
++            const double ts0 = now_s();
+             for (int c = 0; c < NC; ++c) h_prev_pinned[c] = prev;
+             both([&](int c) { ds_step(c, i, prev); });
++            g_pdss += (now_s() - ts0) * 1e3, ++g_pdsn;
+             int bc = 0;   // m10-4x: the first maximum in card order (p13: lower cards' ids are the smaller)
+             for (int c = 1; c < NC; ++c)
+                 if (h_amv_pinned[c] > h_amv_pinned[bc]) bc = c;
+-- 
+2.56.1
+

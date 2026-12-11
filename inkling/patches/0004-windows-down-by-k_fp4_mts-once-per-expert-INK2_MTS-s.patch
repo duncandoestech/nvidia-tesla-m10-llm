@@ -1,0 +1,153 @@
+From 0eba1e640b333f287c4e4eb0a2d8a7ba041a7d6f Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:32:22 -0600
+Subject: [PATCH 04/20] windows: down by k_fp4_mts once per expert (INK2_MTS,
+ same bits as rows6); mts takes the expert base table; finer router marks
+
+---
+ ink2_kern.cuh |  8 +++++---
+ ink2_v1.cu    | 22 ++++++++++++++++++++--
+ m10bench.cu   | 11 +++++++++--
+ 3 files changed, 34 insertions(+), 7 deletions(-)
+
+diff --git a/ink2_kern.cuh b/ink2_kern.cuh
+index fc1d0d3..6ccfb9e 100644
+--- a/ink2_kern.cuh
++++ b/ink2_kern.cuh
+@@ -2363,7 +2363,8 @@ __global__ void __launch_bounds__(TPB) k_fp4_mt(const uint8_t* __restrict__ W, s
+ // different banks) and reads them from shared memory. Same lanes, rows, decode and sums in the same order: the same bits.
+ template <int NBLK, int LPR, int TPB, int KC>
+ __global__ void __launch_bounds__(TPB) k_fp4_mts(const uint8_t* __restrict__ W, size_t estride, int rows, const float* __restrict__ x, int ldx,
+-                                                 int xbypair, const float* escale, const MJob* jobs, const int* njobs, float* y, int ldy) {
++                                                 int xbypair, const float* escale, const MJob* jobs, const int* njobs, float* y, int ldy,
++                                                 const uint8_t* const* ET = nullptr) {   // p30: the experts' bases (each expert contiguous)
+     constexpr int BPL = NBLK / LPR, RPW = 32 / LPR, NCH = (BPL + KC - 1) / KC, CB = KC * LPR, XS = 68;
+     __shared__ float tab[16], sct[256];
+     __shared__ __align__(16) float xs[MT][CB * XS];
+@@ -2374,8 +2375,9 @@ __global__ void __launch_bounds__(TPB) k_fp4_mts(const uint8_t* __restrict__ W,
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int row = (blockIdx.x * (TPB / 32) + warp) * RPW + lane / LPR;
+     const bool live = row < rows;
+-    const uint8_t* codes = W + (size_t) jb.e * estride + (size_t) (live ? row : 0) * NBLK * 32;
+-    const uint32_t* scales = (const uint32_t*) (W + (size_t) jb.e * estride + (size_t) rows * NBLK * 32) + (size_t) (live ? row : 0) * NBLK;
++    const uint8_t* EB = ET ? ET[jb.e] : W + (size_t) jb.e * estride;
++    const uint8_t* codes = EB + (size_t) (live ? row : 0) * NBLK * 32;
++    const uint32_t* scales = (const uint32_t*) (EB + (size_t) rows * NBLK * 32) + (size_t) (live ? row : 0) * NBLK;
+     float acc[MT] = {};
+     for (int ch = 0; ch < NCH; ++ch) {
+         const int k0 = ch * KC, kn = min(KC, BPL - k0), b0 = k0 * LPR, nb = kn * LPR;
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index adcb244..87eece0 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -58,7 +58,7 @@ static long g_psteps[4], g_pall = 0;
+ static double g_pdraft = 0;
+ static long g_pndraft = 0;
+ static const char* g_pname[24] = {"-", "embed", "mix+ctl", "norms", "qkv", "post/kv", "attn", "wo", "xchg1", "router",
+-                                  "gate_up", "situ", "down", "xchg2", "dsfeat", "final+d2in", "head", "softcap/amax", "tail", "", "", "", "", ""};
++                                  "gate_up", "situ", "down", "xchg2", "dsfeat", "final+d2in", "head", "softcap/amax", "tail", "ffn-mix", "ffn-ctl+norm", "router-mat", "attn-mix", ""};
+ static inline void prof_mark(cudaStream_t st, int tag) {
+     cudaEvent_t e;
+     if (g_pfree.empty()) cudaEventCreate(&e); else { e = g_pfree.back(); g_pfree.pop_back(); }
+@@ -86,7 +86,7 @@ static void prof_step(int T, double t_start) {
+         if (!g_psteps[k]) continue;
+         const double n = g_psteps[k];
+         std::fprintf(stderr, "PROF %s steps %ld gpu %.3f ms/step, before-step gap %.3f ms", bn[k], g_psteps[k], g_pgpu[k] / n, g_phost[k] / n);
+-        for (int t = 1; t < 19; ++t)
++        for (int t = 1; t < 23; ++t)
+             if (g_pacc[k][t] > 0) std::fprintf(stderr, " | %s %.3f", g_pname[t], g_pacc[k][t] / n);
+         std::fprintf(stderr, "\n");
+     }
+@@ -262,6 +262,7 @@ struct Engine {
+     int r7tpb = getenv("INK2_R7TPB") ? atoi(getenv("INK2_R7TPB")) : 256;
+     int r6wpb = getenv("INK2_R6WPB") ? atoi(getenv("INK2_R6WPB")) : 4;
+     // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
++    bool mts_on = getenv("INK2_MTS") ? atoi(getenv("INK2_MTS")) != 0 : true;   // m10-opt: k_fp4_mts for draft windows
+     int split_blocks = getenv("INK2_SPLIT_BLOCKS") ? std::max(1, atoi(getenv("INK2_SPLIT_BLOCKS"))) : 112;
+     int d2_blocks = getenv("INK2_D2_BLOCKS") ? std::max(1, atoi(getenv("INK2_D2_BLOCKS"))) : 224;
+     int g1wpb = getenv("INK2_G1WPB") ? atoi(getenv("INK2_G1WPB")) : 2;
+@@ -1416,6 +1417,7 @@ struct Engine {
+                 mix(K, states(K, K.cur), L.attn_rq, L.nrq, K.X3, T);
+                 for (int j = 0; j < 3; ++j) xin[j] = K.X3 + (size_t) (L.full ? j : 0) * T_N;
+             }
++            PM(K, 22);
+             if (loop) {
+                 States S{};
+                 S.p[0] = K.bankS;
+@@ -1723,16 +1725,19 @@ struct Engine {
+         PM(K, 8);
+         // MoE
+         mix(K, states(K, K.cur), L.ffn_rq, 1, K.F, T);
++        PM(K, 19);
+         const float* f = K.F;
+         if (loop) {
+             control(K, L, 3, K.F, K.MS + (size_t) 3 * T_N, K.F2, T);
+             f = K.F2;
+         }
+         rms(K, f, L.ffn_norm, K.FN, T, eps);
++        PM(K, 20);
+         const bool f2r = (f2 & 8) && fz;   // p22: the router's rows and the routing in one launch
+         if (f2r) k_route2<<<NE, 256, 0, K.st>>>(L.gate_inp, K.FN, K.lg, T, L.probs_b, wscale, K.topi, K.topw, K.jobs);
+         else if (stare) gemv32(K, L.gate_inp, NE, N, K.FN, N, K.lg, NE, T);
+         else k_gemv32_rows<<<NE, 256, 0, K.st>>>(L.gate_inp, N, K.FN, N, K.lg, NE, T);
++        PM(K, 21);
+         if (f2r) {
+         } else if (fz) {
+             k_route_jobs<<<T, NE, 0, K.st>>>(K.lg, L.probs_b, wscale, K.topi, K.topw, K.jobs);
+@@ -1761,11 +1766,19 @@ struct Engine {
+         }
+         if (L.fp4 && !ilv && T > 1 && !mt_off) {   // p5b: a window: each picked expert once for all its picks
+             k_mt_jobs<<<1, 128, 0, K.st>>>(K.topi, nj, K.mjobs, K.nmjobs);
++            if (mts_on)   // m10-opt: x staged in shared memory (the same bits)
++                k_fp4_mts<36, 4, 256, 3><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
++                                                                             K.mjobs, K.nmjobs, K.GU, 2 * FF_C, L.gu_t);
++            else
+             k_fp4_mt<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256, 0, K.st>>>(L.gu, (size_t) 2 * FF_C * (N / 64) * 36, 2 * FF_C, K.FN, N, 0, L.gu_s,
+                                                                          K.mjobs, K.nmjobs, K.GU, 2 * FF_C);
+             PM(K, 10);
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
+             PM(K, 11);
++            if (mts_on)
++                k_fp4_mts<NC == 1 ? 9 : FF_C / 64, 1, 128, NC == 1 ? 9 : FF_C / 64><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N,
++                                                                  K.HH, FF_C, 1, L.dn_s, K.mjobs, K.nmjobs, K.EY, N, L.dn_t);
++            else
+             k_fp4_mt<NC == 1 ? 9 : FF_C / 64, 1, 128><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.mjobs,
+                                                                   K.nmjobs, K.EY, N);
+         } else if (L.fp4 && !ilv) {   // p4d: planar experts, gate_up by rows of 4 lanes, down by 288-block tiles
+@@ -1779,6 +1792,11 @@ struct Engine {
+             k_situ<<<(nj * FF_C + 255) / 256, 256, 0, K.st>>>(K.GU, K.HH, nj, situ_b, situ_lb);
+             PM(K, 11);
+             constexpr int DNB = FF_C / 64, DNR = NC == 4 ? 32 : 288 / DNB;   // p30: down's tile (9 x 32 rows a warp with two cards, 18 x 16 with one; m10-4x: 5 x 32 with four)
++            if (mts_on && T > 1 && !perm) {   // m10-opt: a window's down by expert once (k_fp4_mts, x in shared memory): the same bits as rows6
++                k_mt_jobs<<<1, 128, 0, K.st>>>(K.topi, nj, K.mjobs, K.nmjobs);
++                k_fp4_mts<DNB, 1, 128, DNB><<<dim3(N / 128, nj), 128, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s,
++                                                                             K.mjobs, K.nmjobs, K.EY, N, L.dn_t);
++            } else
+             if (r6wpb == 1) k_fp4_rows6<DNB, DNR, 1><<<dim3(N / DNR, nj), 32, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+                                                                           K.EY, N, perm, L.dn_t);
+             else if (r6wpb == 2) k_fp4_rows6<DNB, DNR, 2><<<dim3(N / (2 * DNR), nj), 64, 0, K.st>>>(L.dn, (size_t) N * (FF_C / 64) * 36, N, K.HH, FF_C, 1, L.dn_s, K.jobs,
+diff --git a/m10bench.cu b/m10bench.cu
+index 88de1f1..6bcd690 100644
+--- a/m10bench.cu
++++ b/m10bench.cu
+@@ -76,8 +76,15 @@ int main() {
+         r1("gate_up mts<36,4," #TPB "," #KC ">", timeit(f), kgu); std::printf("    %s\n", same(gu_p, f)); }
+ #define DNS(KC, TPB) { auto f = [&] { k_fp4_mts<5, 1, TPB, KC><<<dim3(N / TPB, nj), TPB>>>(dn, dn_e, N, h, FF_C, 1, esc, mj, nmj, y2, N); }; \
+         r1("down mts<5,1," #TPB "," #KC ">", timeit(f), kdn); std::printf("    %s\n", same(dn_p, f)); }
+-        GUS(1, 256) GUS(3, 256) GUS(9, 256) GUS(3, 128) GUS(3, 512)
+-        DNS(5, 128) DNS(5, 64) DNS(5, 256) DNS(1, 128)
++        GUS(3, 256)
++        DNS(5, 128)
++        {   // production windows: rows7 / rows6 once per pick (INK2_MT unset), jobs in pick order
++            std::vector<EJob> pj; for (int i = 0; i < nj; ++i) pj.push_back(EJob{i / TOPK, i % TOPK, topi[i]});
++            EJob* pjd = up(pj);
++            r1("gate_up rows7 per pick (prod)", timeit([&] { k_fp4_rows7<36, 4, 256><<<dim3(2 * FF_C / 64, nj), 256>>>(gu, gu_e, 2 * FF_C, x, N, 0, esc, pjd, y, 2 * FF_C); }), kgu);
++            r1("down rows6 per pick (prod)", timeit([&] { k_fp4_rows6<5, 32, 4><<<dim3(N / 128, nj), 128>>>(dn, dn_e, N, h, FF_C, 1, esc, pjd, y, N); }), kdn);
++            CK(cudaFree(pjd));
++        }
+         CK(cudaFree(dtopi)); CK(cudaFree(mj)); CK(cudaFree(nmj));
+     }
+     return 0;
+-- 
+2.56.1
+

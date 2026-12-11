@@ -1,0 +1,85 @@
+From ebe7fc6658676987a51b037b117e93644dedfdbe Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:09:30 -0600
+Subject: [PATCH 17/20] DFlash 2 FFN split over the cards (INK2_D2_SPLIT):
+ gate/up rows, down columns, xch at exchange 120..124
+
+---
+ ink2_v1.cu | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index 1512848..e40826b 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -330,6 +330,7 @@ struct Engine {
+     bool perm_on = getenv("INK2_PERM") ? atoi(getenv("INK2_PERM")) != 0 : false;   // p11: a window's expert jobs by expert (21. 11.: same speed, off)
+     int feed_t = getenv("INK2_FEED_T") ? std::max(1, std::min(MAXT, atoi(getenv("INK2_FEED_T")))) : 8;   // p23: 8 rows (16 rows: 239 ms, 8 rows: 56 ms)   // windows of the writing path when reading (test: 1 = token by token)
+     bool t1tt_on = getenv("INK2_T1TT") ? atoi(getenv("INK2_T1TT")) != 0 : true;   // p9: window GEMV with T at compile time
++    bool d2_split = NC > 1 && getenv("INK2_D2_SPLIT") && atoi(getenv("INK2_D2_SPLIT")) != 0;   // m10-opt: the DFlash 2 FFN split over the cards
+     bool ds_split = NC > 1 && getenv("INK2_DS_SPLIT") && atoi(getenv("INK2_DS_SPLIT")) != 0;   // m10-opt: the DSpark FFN split over the cards
+     bool ds_t1 = getenv("INK2_DS_T1") ? atoi(getenv("INK2_DS_T1")) != 0 : true;      // p9: the drafter's GEMV by gemv8_t1T
+     bool pf_attb = getenv("INK2_PF_ATTB") ? atoi(getenv("INK2_PF_ATTB")) != 0 : true;   // p3f: window layers' attention in one batched call
+@@ -2191,9 +2192,16 @@ struct Engine {
+             D.wk[il] = q8(K, b + "attn_k.weight", 0, -1, 0, -1, G);
+             D.wv[il] = q8(K, b + "attn_v.weight", 0, -1, 0, -1, G);
+             D.wo[il] = q8(K, b + "attn_output.weight", 0, -1, 0, -1, G);
++            if (d2_split) {   // m10-opt: this card's D2FF / NC of the FFN; parts summed by xch
++                const int f0 = K.c * (D2FF / NC), f1 = f0 + D2FF / NC;
++                D.gate[il] = q8(K, b + "ffn_gate.weight", f0, f1, 0, -1, G);
++                D.up[il] = q8(K, b + "ffn_up.weight", f0, f1, 0, -1, G);
++                D.down[il] = q8(K, b + "ffn_down.weight", 0, -1, f0, f1, G);
++            } else {
+             D.gate[il] = q8(K, b + "ffn_gate.weight", 0, -1, 0, -1, G);
+             D.up[il] = q8(K, b + "ffn_up.weight", 0, -1, 0, -1, G);
+             D.down[il] = q8(K, b + "ffn_down.weight", 0, -1, 0, -1, G);
++            }
+             D.aproj[il] = q8(K, b + "attn_conv_proj.weight", 0, -1, 0, -1, G);
+             D.mproj[il] = q8(K, b + "ffn_conv_proj.weight", 0, -1, 0, -1, G);
+             D.anorm[il] = f32(K, b + "attn_norm.weight", 0, 0, G);
+@@ -2316,6 +2324,7 @@ struct Engine {
+         Card& K = cards[c];
+         D2W& D = K.D2;
+         CK(cudaSetDevice(K.dev));
++        if (d2_split) K.xidx = 120;   // m10-opt: exchanges 120..124 of this forward's sequence numbers (a forward uses 97)
+         int hp[DBLK];
+         for (int i = 0; i < DBLK; ++i) hp[i] = P + i;
+         CK(cudaMemcpyAsync(D.bpos, hp, R * sizeof(int), cudaMemcpyHostToDevice, K.st));
+@@ -2343,10 +2352,12 @@ struct Engine {
+             k_rms<<<R, 256, 0, K.st>>>(D.x, N, D.fnorm[il], D.xn, N, N, d2_eps);
+             d2gemv(K, D.mproj[il], D.xn, N, D.dyn, D2DYN, R);
+             k_d2_conv<<<cg, 256, 0, K.st>>>(D.xn, D.dyn, D.mbase[il], 0, D.c);
+-            d2gemv(K, D.gate[il], D.c, N, D.g, D2FF, R);
+-            d2gemv(K, D.up[il], D.c, N, D.u, D2FF, R);
+-            k_ds_swiglu<<<(R * D2FF + 255) / 256, 256, 0, K.st>>>(D.g, D.u, D.h, R * D2FF);
+-            d2gemv(K, D.down[il], D.h, D2FF, D.o, N, R);
++            const int FS = d2_split ? D2FF / NC : D2FF;   // m10-opt
++            d2gemv(K, D.gate[il], D.c, N, D.g, FS, R);
++            d2gemv(K, D.up[il], D.c, N, D.u, FS, R);
++            k_ds_swiglu<<<(R * FS + 255) / 256, 256, 0, K.st>>>(D.g, D.u, D.h, R * FS);
++            d2gemv(K, D.down[il], D.h, FS, D.o, N, R);
++            if (d2_split) xch(K, D.o, R * N);   // m10-opt: the cards' parts summed in card order
+             k_d2_conv<<<cg, 256, 0, K.st>>>(D.o, D.dyn, D.mbase[il] + 2 * N, 1, D.t1);
+             k_add<<<nr, 256, 0, K.st>>>(D.x, D.x, D.t1, (size_t) R * N);
+         }
+@@ -3415,7 +3426,7 @@ struct Engine {
+             if (it == K.graphs.end()) {
+                 g_pcap = true;
+                 CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+-                forward_body(c, T, nparts, all_rows); if (ds_split && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
++                forward_body(c, T, nparts, all_rows); if ((ds_split || d2_split) && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
+                 cudaGraph_t gr;
+                 CK(cudaStreamEndCapture(K.st, &gr));
+                 cudaGraphExec_t ex;
+@@ -3426,7 +3437,7 @@ struct Engine {
+             }
+             CK(cudaGraphLaunch(it->second, K.st));
+         } else {
+-            forward_body(c, T, nparts, all_rows); if (ds_split && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
++            forward_body(c, T, nparts, all_rows); if ((ds_split || d2_split) && cards[c].xidx > 120) throw std::runtime_error("ds_split: a forward used more than 120 exchanges");
+         }
+         if (dev_amax && want_logits)   // p47
+             CK(cudaMemcpy2DAsync(h_logits + (size_t) c * NV_C, (size_t) NV * 4, K.logits, (size_t) NV_C * 4, (size_t) NV_C * 4,
+-- 
+2.56.1
+

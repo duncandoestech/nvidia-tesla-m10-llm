@@ -1,0 +1,285 @@
+From e0443fd08e508a5ae675504c537a80f4672b2b42 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:58:40 -0600
+Subject: [PATCH 05/74] legacy fifo/rmapi: GM107 channels, runlists and USERD
+
+Fixes found bringing up a Tesla M10 die (GM107GL, 10de:13bd) far enough
+that every RM call libcuda makes for cuCtxCreate succeeds (#245, #84):
+
+- RM-owned USERD: channel 0 owns offset 0 (chid * 512); answer FBMEM for
+  CLIENT_GET_ADDR_SPACE_TYPE on a channel, as stock does.
+- GM10x advertises KEPLER_CHANNEL_GPFIFO_B (0xa16f), not 0xb06f.
+- Program NV_PFIFO_BAR1_BASE (0x2254) on the legacy path; without it PFIFO
+  raises BIND_ERROR 2 (SNOOP_WITHOUT_BAR1). Keep the user heap above the
+  USERD slots.
+- Kepler..Pascal NV_RAMRL TSG entry layout (id | TSG<<13 | scale<<14 |
+  timeout<<18 | len<<26); the old layout raises SCHED_ERROR 0x20.
+- GM107 PTOP engine->runlist table; a parameterless copy object gets the
+  CE on the runlist of its channel (GRCE on the GR channel).
+- GM107 GET_ENGINES_V2, GR_GET_CAPS_V2 and ECC status answers recorded
+  from stock 580.178.04.
+
+---
+ src/nvidia/kernel/rmapi_engine.rs          | 19 ++++++++++
+ src/nvidia/kernel/rmapi_node.rs            |  3 +-
+ src/nvidia/src/gpu/legacy_hal.rs           | 20 ++++++----
+ src/nvidia/src/rmapi/channel.rs            | 23 ++++++++++-
+ src/nvidia/src/rmapi/gpu.rs                | 44 ++++++++++++++++++++++
+ src/nvidia/src/rmapi/node.rs               |  3 +-
+ src/nvidia/src/rmapi/providers/class_db.rs |  4 +-
+ 7 files changed, 103 insertions(+), 13 deletions(-)
+
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index e5c16d9..0b11654 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -2777,6 +2777,11 @@ impl LiveEngine {
+             self.pramin_zero(ctx_vram, main_sz);
+             self.gr_ctx_vram = ctx_vram;
+         }
++        // Channels with RM-owned USERD (chid * 512 from VRAM 0, reached through BAR1) need
++        // NV_PFIFO_BAR1_BASE (0x2254) valid (bit 28). [O] Without it a GM107 raises
++        // BIND_ERROR 2 (SNOOP_WITHOUT_BAR1) and the runlist never leaves PENDING; stock
++        // leaves 0x10000000 here.
++        self.wr32(0x2254, 0x1000_0000);
+         self.active = true;
+     }
+ 
+@@ -3213,6 +3218,20 @@ impl Engine for LiveEngine {
+     }
+ 
+     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
++        // GM107 (BOOT0 arch 0x110) PTOP device-info table, [O] read on a Tesla M10 die:
++        // - Runlist 0: GR0 (0x01), CE2/GRCE (0x0b)
++        // - Runlist 1: NVDEC (0x13), runlist 2: NVENC (0x1b), runlist 3: SEC (0x26)
++        // - Runlist 4: CE0 (0x09). There is no CE1.
++        if (self.rd32(0) >> 20) & 0x1f0 == 0x110 {
++            return match engine {
++                1 | 0x0b => Some(0),
++                9 => Some(4),
++                0x13 => Some(1),
++                0x1b => Some(2),
++                0x26 => Some(3),
++                _ => None,
++            };
++        }
+         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
+         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
+         // - Runlist 1: NVDEC0 (0x13)
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index b22f75e..8d88cfa 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -911,7 +911,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
+         let mut legacy_pci_dev_id = 0u32;
+         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+-                base: 0,
++                // VRAM [0, 1 MiB) holds the RM-owned BAR1 USERD slots (chid * 512).
++                base: 0x10_0000,
+                 last: user_top.saturating_sub(1),
+             });
+             legacy_uuid = facts.uuid;
+diff --git a/src/nvidia/src/gpu/legacy_hal.rs b/src/nvidia/src/gpu/legacy_hal.rs
+index 4954bb3..5dd1d89 100644
+--- a/src/nvidia/src/gpu/legacy_hal.rs
++++ b/src/nvidia/src/gpu/legacy_hal.rs
+@@ -1563,12 +1563,18 @@ pub mod fifo {
+         timeslice_scale: u8,
+         timeslice_timeout: u8,
+     ) -> [u32; 2] {
+-        let w0 = 1u32
+-            | (((timeslice_timeout as u32) & 0xf) << 8)
+-            | (((timeslice_scale as u32) & 0xf) << 12)
+-            | ((tsg_length as u32) << 16);
+-        let w1 = tsg_id & 0x0fff;
+-        [w0, w1]
++        // Kepler..Pascal NV_RAMRL TSG entry (nouveau `gk110_runl_insert_cgrp`, nvgpu
++        // `hw_ram_gm20b.h` / `hw_ram_gp10b.h`):
++        // word0 = ID[11:0] | TYPE_TSG (bit 13) | TIMESLICE_SCALE[17:14] |
++        //         TIMESLICE_TIMEOUT[25:18] | TSG_LENGTH[31:26]; word1 = 0.
++        // [O] The previous (Volta-style) layout makes a GM107 raise PFIFO SCHED_ERROR
++        // 0x20 (BAD_TSG) on the first submit; this layout schedules.
++        let w0 = (tsg_id & 0x0fff)
++            | (1 << 13)
++            | (((timeslice_scale as u32) & 0xf) << 14)
++            | ((timeslice_timeout as u32) << 18)
++            | (((tsg_length as u32) & 0x3f) << 26);
++        [w0, 0]
+     }
+ 
+     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
+@@ -2127,7 +2133,7 @@ mod tests {
+         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
+         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
+         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
+-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
++        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
+         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
+         assert_eq!(
+             rl[0],
+diff --git a/src/nvidia/src/rmapi/channel.rs b/src/nvidia/src/rmapi/channel.rs
+index d74df4e..9b23604 100644
+--- a/src/nvidia/src/rmapi/channel.rs
++++ b/src/nvidia/src/rmapi/channel.rs
+@@ -40,6 +40,8 @@ pub const CLASS_GROUP: u32 = 0xa06c;
+ pub const CLASS_SHARE: u32 = 0x9067;
+ pub const CLASS_CHANNEL: u32 = 0xc36f;
+ pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
++/// KEPLER_CHANNEL_GPFIFO_B: the channel class stock 580 lists on GM10x.
++pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
+ pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
+ pub const CLASS_COMPUTE: u32 = 0xc3c0;
+ pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
+@@ -1599,7 +1601,10 @@ impl<A: RmAlloc> Table<A> {
+         let userd_memory = word(request.params, 0x20);
+         let userd_offset = quad(request.params, 0x40);
+         let (base, userd) = if userd_memory == 0 {
+-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
++            if matches!(
++                request.class,
++                CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
++            ) {
+                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
+                 (slot_off, slot_off)
+             } else {
+@@ -1962,7 +1967,21 @@ impl<A: RmAlloc> Table<A> {
+             }
+             // Without full parameters the class is looked up by its id alone
+             // (gpuGetClassByClassId), which selects CE0.
+-            c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
++            // When CE0 does not share the channel's runlist (GM107: CE0 is on runlist 4,
++            // the GRCE CE2 on runlist 0 with GR), pick the CE that does; otherwise CE0.
++            c if is_copy_class(c) => {
++                let current = self
++                    .channel(request.client, request.parent)
++                    .filter(|ch| ch.runlist_set)
++                    .map(|ch| ch.runlist);
++                let index = current
++                    .and_then(|rl| {
++                        (0..20u32)
++                            .find(|&i| engine.engine_runlist(ch_gpu, ENGINE_COPY0 + i) == Some(rl))
++                    })
++                    .unwrap_or(0);
++                (ENGDESC_COPY | index, ENGINE_COPY0 + index)
++            }
+             c if is_compute_class(c) => (ENGDESC_GR0, ENGINE_GR0),
+             CLASS_NVDEC => {
+                 let instance = if request.params.len() >= 12 {
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 2781d70..63afa44 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -4483,6 +4483,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+             },
+             // An object without a GPU behind it.
+             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
++            // Pre-Volta channels with RM-owned USERD are mapped by libcuda through the
++            // channel handle. [O] Stock 580 on a GM107 answers 2 (FBMEM).
++            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
++                Some(_) => memory::ADDR_SPACE_FBMEM,
++                None => return status::NOT_SUPPORTED,
++            },
+             _ => return status::NOT_SUPPORTED,
+         };
+         put(params, 8, kind);
+@@ -5016,6 +5022,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             channel::CLASS_GROUP => self.channel_group(object, params, scope),
+             channel::CLASS_SHARE => self.context_share(object, params),
+             channel::CLASS_CHANNEL
++            | channel::CLASS_CHANNEL_KEPLER_B
+             | channel::CLASS_CHANNEL_MAXWELL
+             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
+             channel::CLASS_COMPUTE
+@@ -5696,6 +5703,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 }
+                 status::OK
+             }
++            // [O] GM107 has no ECC; stock answers NOT_SUPPORTED.
++            CMD_GPU_ECC_STATUS if gpu.arch()[0] == 0x110 => status::NOT_SUPPORTED,
+             CMD_GPU_ECC_STATUS => {
+                 clear(params);
+                 if gpu.ecc_enabled && params.len() >= 0xf4 {
+@@ -6060,6 +6069,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                 None => status::NOT_SUPPORTED,
+             },
++            // [O] Stock GM107 GR caps (48 bytes, Tesla M10).
++            CMD_GR_CAPS_V2 if gpu.arch()[0] == 0x110 && gpu.gr_fs.is_some() => {
++                clear(params);
++                const GM107: [u32; 12] = [
++                    0x0000_2eb0,
++                    0x0100_0000,
++                    0x1000_0000,
++                    0x1000_0800,
++                    0x0080_0010,
++                    0x0000_801c,
++                    0,
++                    0,
++                    0,
++                    0,
++                    1,
++                    0,
++                ];
++                for (i, &w) in GM107.iter().enumerate() {
++                    if 4 * i + 4 <= params.len() {
++                        put(params, 4 * i, w);
++                    }
++                }
++                status::OK
++            }
+             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
+                 Some(_) => gr_caps_v2(params),
+                 None => status::NOT_SUPPORTED,
+@@ -6277,6 +6310,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 status::OK
+             }
+             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
++            // [O] Stock GM107 engine list: GR0, CE0, CE2, NVDEC, NVENC, 0x22, SEC.
++            CMD_ENGINES if gpu.arch()[0] == 0x110 => {
++                clear(params);
++                const GM107: [u32; 8] = [7, 0x01, 0x09, 0x0b, 0x13, 0x1b, 0x22, 0x26];
++                for (i, &w) in GM107.iter().enumerate() {
++                    if 4 * i + 4 <= params.len() {
++                        put(params, 4 * i, w);
++                    }
++                }
++                status::OK
++            }
+             CMD_ENGINES => {
+                 let stage = gpu.engine_stage();
+                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
+diff --git a/src/nvidia/src/rmapi/node.rs b/src/nvidia/src/rmapi/node.rs
+index 2f25a5f..6fefd80 100644
+--- a/src/nvidia/src/rmapi/node.rs
++++ b/src/nvidia/src/rmapi/node.rs
+@@ -654,7 +654,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
+             // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
+             // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
+             Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
+-                Some((gpu, userd)) if userd != 0 => memory::Object {
++                // Channel id 0 owns USERD offset 0 (id * 512), which is a valid slot.
++                Some((gpu, userd)) => memory::Object {
+                     client,
+                     handle,
+                     gpu,
+diff --git a/src/nvidia/src/rmapi/providers/class_db.rs b/src/nvidia/src/rmapi/providers/class_db.rs
+index 56dc776..2e94a2f 100644
+--- a/src/nvidia/src/rmapi/providers/class_db.rs
++++ b/src/nvidia/src/rmapi/providers/class_db.rs
+@@ -93,10 +93,10 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
+     match arch[0] {
+         // Maxwell (GM10x / GM20x)
+         0x110 | 0x120 => match class {
+-            0xc36f => Some(0xb06f), // MAXWELL_CHANNEL_GPFIFO_A
++            0xc36f => Some(if arch[0] == 0x110 { 0xa16f } else { 0xb06f }), // KEPLER_CHANNEL_GPFIFO_B / MAXWELL_CHANNEL_GPFIFO_A
+             0xc3c0 => Some(if arch[0] == 0x110 { 0xb0c0 } else { 0xb1c0 }), // MAXWELL_COMPUTE_A/B
+             0xc397 => Some(if arch[0] == 0x110 { 0xb097 } else { 0xb197 }), // MAXWELL_A/B
+-            0xc3b5 => Some(0xb0b5), // MAXWELL_DMA_COPY_A
++            0xc3b5 => Some(0xb0b5),                                         // MAXWELL_DMA_COPY_A
+             0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
+             other => Some(other),
+         },
+-- 
+2.56.1
+

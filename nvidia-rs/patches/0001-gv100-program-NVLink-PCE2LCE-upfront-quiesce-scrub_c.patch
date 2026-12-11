@@ -1,0 +1,203 @@
+From db720ba4a63275b30f604d574908a641638ff354 Mon Sep 17 00:00:00 2001
+From: Eric Hartford <eric@quixi.ai>
+Date: Wed, 2 Dec 2026 07:25:19 +0000
+Subject: [PATCH 01/74] gv100: program NVLink PCE2LCE upfront, quiesce scrub_ce
+ on change, and clear faulted CEs in deactivate()
+
+Fixes two GV100 multi-GPU bugs observed on 8x Tesla V100-SXM2-32GB:
+
+1. PCE8 (NV_PFAULT_MMU_ENG_ID_CE8 = 0x17) UNBOUND_INST_BLOCK on CE3 VRAM scrub:
+   pmu_bringup.rs previously programmed the PCIe-only PCE2LCE map (Table[0],
+   leaving PCE8 = 0xf) before PFIFO/CE bringup, and set_nvlink_ready_and_train()
+   later reprogrammed PCE2LCE to Table[4] (bonding PCE8 onto LCE3) while
+   SCRUB_CHID=0xffe was already bound on SCRUB_RUNLIST=7 (LCE3). That left PCE8
+   without a bound instance block so the first NV01_MEMORY_LOCAL_USER (0x40)
+   scrub_ce_memset_zero() faulted on SCRUB_SEM_VA (0x1_0000_2000) with
+   UNBOUND_INST_BLOCK and timed out TSG_PREEMPT (NOTE_SCRUB_CE 0xdead_0002).
+   - Program Table[4] upfront in pmu_bringup.rs on NVLink-capable SXM2 GPUs
+     (keeping Table[0] when NVLink is fused off).
+   - Track the programmed hardware PCE2LCE map as a packed u64 key per
+     LiveEngine (ce_pce2lce_key) so set_nvlink_ready_and_train() skips
+     redundant rewrites when the topology matches, and cleanly stops/resets/
+     re-initializes scrub_ce if a topology change is required.
+
+2. Clean module unload after a non-replayable CE MMU fault:
+   deactivate() did not reset wedged CE engines or call clear_pfifo_pbdma_intrs()
+   when a non-replayable HUB MMU fault (0x100e60) or stuck TSG preempt (0x2634)
+   was latched, causing PMU unbind (_nv052303rm) to time out, ACR WPR unlock to
+   fail (0xdead_0007), and BAR0 to be leaked (-EBUSY on next insmod).
+   - Reset CE0..CE8 via NV_PMC_ENABLE (0x200) when 0x100e60 VALID or 0x2634
+     PENDING is set, and call clear_pfifo_pbdma_intrs() during deactivate().
+
+Verified on 8x Tesla V100-SXM2-32GB: check_kernel_module.py passes (0 GOT
+relocations, largest_stack 1000), hot-reload unloads/reloads cleanly without
+reboot, and all 8 GPUs pass cuDevicePrimaryCtxRetain (73-155 ms) and PyTorch
+2.17+cu135 FP32/FP16/BF16 GEMM, cuDNN, Triton, CUDA Graphs, SDPA, and P2P.
+---
+ src/nvidia/kernel/pmu_bringup.rs  | 14 +++---
+ src/nvidia/kernel/rmapi_engine.rs | 71 ++++++++++++++++++++++++++++++-
+ src/nvidia/kernel/rmapi_node.rs   |  2 +-
+ 3 files changed, 78 insertions(+), 9 deletions(-)
+
+diff --git a/src/nvidia/kernel/pmu_bringup.rs b/src/nvidia/kernel/pmu_bringup.rs
+index ea5e4c2..cd8b2d7 100644
+--- a/src/nvidia/kernel/pmu_bringup.rs
++++ b/src/nvidia/kernel/pmu_bringup.rs
+@@ -2915,16 +2915,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
+                                     hshub_ok && seq_ok
+                                 };
+                                 if nvlink_ready {
+-                                    // Single-SXM2 / pre-peer-discovery safety (Issue #18): start
+-                                    // with DAT_00f8f4a0 entry 0 PCIe map until peer links train.
++                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
++                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
++                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
+                                     let fused_off =
+                                         nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
+                                             io.registers,
+                                         );
+-                                    let topo =
+-                                        nv_rs_core::gpu::nvlink_gv100::select_gv100_pce2lce_topology(
+-                                            fused_off, 0, 0, 0,
+-                                        );
++                                    let topo = if fused_off {
++                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[0]
++                                    } else {
++                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
++                                    };
+                                     let _ = nv_rs_core::gpu::nvlink_gv100::configure_gv100_ce_pce2lce_for_topology(
+                                         io.registers,
+                                         topo,
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index c80da96..e5c16d9 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -481,6 +481,8 @@ pub struct LiveEngine {
+     pub bound_irq_gen: u64,
+     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
+     pub scrub_ce: ScrubCeState,
++    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
++    pub ce_pce2lce_key: u64,
+     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
+     pub bar1_ext_pde1: u64,
+     pub bar1_ext_dir_end: u32,
+@@ -551,6 +553,7 @@ impl LiveEngine {
+             bound_irq_handle: core::ptr::null_mut(),
+             bound_irq_gen: 0,
+             scrub_ce: ScrubCeState::empty(),
++            ce_pce2lce_key: u64::MAX,
+             bar1_ext_pde1: 0,
+             bar1_ext_dir_end: 0,
+             bar1_ext_bytes: 0,
+@@ -1653,6 +1656,11 @@ impl LiveEngine {
+         self.gpu_id = gpu_id;
+         self.pci = pci;
+         self.arch_mode = EngineArchMode::VoltaGv100;
++        let mut hw_pce_key = 0u64;
++        for i in 0..9u64 {
++            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
++        }
++        self.ce_pce2lce_key = hw_pce_key;
+         self.reset_mig_and_pmu_defaults(false);
+         self.bar1_identity_base = bar1_base;
+         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
+@@ -2481,6 +2489,31 @@ impl LiveEngine {
+                     }
+                 }
+             }
++            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
++            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
++            // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
++            // WPR unlock never time out and leave BAR0 leaked across module reloads.
++            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
++                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
++            {
++                const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
++                    | (1 << 7)
++                    | (1 << 9)
++                    | (1 << 10)
++                    | (1 << 11)
++                    | (1 << 21)
++                    | (1 << 22)
++                    | (1 << 23)
++                    | (1 << 24);
++                let pmc = self.rd32(0x200);
++                self.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
++                let _ = self.rd32(0x200);
++                unsafe { nv_rs_os_busy_us(20) };
++                self.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
++                let _ = self.rd32(0x200);
++                unsafe { nv_rs_os_busy_us(20) };
++            }
++            self.clear_pfifo_pbdma_intrs();
+             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
+             let rl_evt = self.rd32(0x2a00);
+             if rl_evt != 0 {
+@@ -3991,7 +4024,7 @@ impl LiveEnginePool {
+     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
+     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
+     #[inline(never)]
+-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
++    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
+         use nv_rs_core::gpu::nvlink_gv100 as nvl;
+         if let Some(eng) = self.by_gpu_mut(gpu_id) {
+             eng.nvlink_ready = true;
+@@ -4365,7 +4398,41 @@ impl LiveEnginePool {
+                     max_links,
+                     num_peers as u32,
+                 );
+-                let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
++                let mut topo_key = 0u64;
++                for i in 0..9usize {
++                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
++                }
++                if eng.ce_pce2lce_key != topo_key {
++                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
++                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
++                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
++                    // instead of faulting with UNBOUND_INST_BLOCK.
++                    let had_scrub = eng.scrub_ce.active;
++                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
++                    if quiesced {
++                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
++                            | (1 << 7)
++                            | (1 << 9)
++                            | (1 << 10)
++                            | (1 << 11)
++                            | (1 << 21)
++                            | (1 << 22)
++                            | (1 << 23)
++                            | (1 << 24);
++                        let pmc = eng.rd32(0x200);
++                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
++                        let _ = eng.rd32(0x200);
++                        unsafe { nv_rs_os_busy_us(20) };
++                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
++                        let _ = eng.rd32(0x200);
++                        unsafe { nv_rs_os_busy_us(20) };
++                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
++                        eng.ce_pce2lce_key = topo_key;
++                        if had_scrub {
++                            eng.init_scrub_ce(runlists);
++                        }
++                    }
++                }
+             }
+         }
+     }
+diff --git a/src/nvidia/kernel/rmapi_node.rs b/src/nvidia/kernel/rmapi_node.rs
+index 7b8c861..b22f75e 100644
+--- a/src/nvidia/kernel/rmapi_node.rs
++++ b/src/nvidia/kernel/rmapi_node.rs
+@@ -691,7 +691,7 @@ pub(crate) unsafe fn activate_runtime(
+         );
+         if nvlink_ready {
+             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+-            engines.set_nvlink_ready_and_train(gpu_id);
++            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
+             engines.for_each_nvlink_state(|gid, mask, links| {
+                 if let Some(f) = node.gpus.facts_mut(gid) {
+                     f.active_nvlink_mask = mask;
+-- 
+2.56.1
+

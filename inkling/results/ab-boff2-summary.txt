@@ -1,0 +1,4 @@
+== boff2 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_GRAF=1 -e INK2_GRAF_WIN=1 -e INK2_T1TTS=4 -e INK2_DS_SPLIT=1)
+  boff2-r1 fresh write 22.7 read 26.2 draft 340/643
+  boff2-r2 fresh write 23.5 read 45.2 draft 413/726
+ab-boff2 DONE

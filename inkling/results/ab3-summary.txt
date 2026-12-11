@@ -1,0 +1,11 @@
+== mts1 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10)
+  mts1-r1 fresh write 19.1 read 27.5 draft 342/635
+  mts1-r2 fresh write 18.9 read 43.6 draft 344/641
+PROF drafter calls 1577, 13.507 ms a call
+PROF T=2-4 steps 737 gpu 78.013 ms/step, before-step gap 14.502 ms | embed 0.030 | mix+ctl 8.952 | norms 0.657 | qkv 8.1
+== mts0 (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10 -e INK2_MTS=0)
+  mts0-r1 fresh write 19.4 read 29.4 draft 343/590
+  mts0-r2 fresh write 19.1 read 45.7 draft 315/567
+PROF drafter calls 1188, 13.402 ms a call
+PROF T=2-4 steps 544 gpu 77.409 ms/step, before-step gap 14.535 ms | embed 0.031 | mix+ctl 8.905 | norms 0.654 | qkv 8.1
+ab3 DONE

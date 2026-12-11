@@ -1,0 +1,183 @@
+From 885ae0fde69a6b1ed45f8f31efb50b51005b7556 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:24:17 -0600
+Subject: [PATCH 12/20] controllers gain/forget: k_ctrl_gf8 (8 lanes a column,
+ same additions; INK2_CTL_GF8, on)
+
+---
+ ctlbench.cu   |  8 +++++---
+ gf8.cuh       | 36 ++++++++++++++++++++++++++++++++++++
+ ink2_fuse.cuh | 34 ++++++++++++++++++++++++++++++++++
+ ink2_v1.cu    | 16 +++++++++-------
+ 4 files changed, 84 insertions(+), 10 deletions(-)
+ create mode 100644 gf8.cuh
+
+diff --git a/ctlbench.cu b/ctlbench.cu
+index 946915f..d2507b2 100644
+--- a/ctlbench.cu
++++ b/ctlbench.cu
+@@ -2,6 +2,7 @@
+ #include "ink2_kern.cuh"
+ #include "ink2_fuse.cuh"
+ #include "ctlr.cuh"
++
+ #include <random>
+ #include <vector>
+ using namespace ink2;
+@@ -43,11 +44,9 @@ int main() {
+ #define R(RPB) { const float tr = timeit([&] { k_ctrl_downTR<RPB><<<dim3(RANK / RPB, 3), 256>>>(B, T); }); \
+                  CK(cudaMemset(B.g[0], 0, MAXT * RANK * 4)); k_ctrl_downTx<<<dim3(T, RANK, 3), 256>>>(A, 1); k_ctrl_downTR<RPB><<<dim3(RANK / RPB, 3), 256>>>(B, T); CK(cudaDeviceSynchronize()); \
+                  std::printf("  R%d %6.1f %s", RPB, tr, same(T)); }
+-        R(2)
+ #define RW(RPB) { const float tr = timeit([&] { k_ctrl_downTW<RPB><<<dim3(RANK / RPB, 3), 256>>>(B, T); }); \
+                  CK(cudaMemset(B.g[0], 0, MAXT * RANK * 4)); k_ctrl_downTx<<<dim3(T, RANK, 3), 256>>>(A, 1); k_ctrl_downTW<RPB><<<dim3(RANK / RPB, 3), 256>>>(B, T); CK(cudaDeviceSynchronize()); \
+                  std::printf("  W%d %6.1f %s", RPB, tr, same(T)); }
+-        RW(1) RW(2) RW(4)
+         {   // gf: U rows at once vs one, outputs compared
+             float* y2[3]; for (int j = 0; j < 3; ++j) CK(cudaMalloc(&y2[j], (size_t) MAXT * N * 4));
+             Ctl3 C = A; for (int j = 0; j < 3; ++j) C.y[j] = y2[j];
+@@ -55,7 +54,10 @@ int main() {
+ #define GU(U) { const float tu = timeit([&] { k_ctrl_gfxU<U><<<dim3(N / 8, 3), 256>>>(C, T); }); CK(cudaDeviceSynchronize()); bool ok = true; \
+                 for (int j = 0; j < 3; ++j) { std::vector<uint32_t> a((size_t) T * N), b((size_t) T * N); CK(cudaMemcpy(a.data(), A.y[j], a.size() * 4, cudaMemcpyDeviceToHost)); \
+                 CK(cudaMemcpy(b.data(), y2[j], b.size() * 4, cudaMemcpyDeviceToHost)); ok = ok && a == b; } std::printf("  gfU%d %6.1f %s", U, tu, ok ? "bits same" : "BITS DIFFER"); }
+-            GU(2) GU(4)
++            GU(2)
++            { const float t8 = timeit([&] { k_ctrl_gf8<<<dim3(N / 32, 3), 256>>>(C, T); }); CK(cudaDeviceSynchronize()); bool ok = true;
++              for (int j = 0; j < 3; ++j) { std::vector<uint32_t> a((size_t) T * N), b((size_t) T * N); CK(cudaMemcpy(a.data(), A.y[j], a.size() * 4, cudaMemcpyDeviceToHost));
++              CK(cudaMemcpy(b.data(), y2[j], b.size() * 4, cudaMemcpyDeviceToHost)); ok = ok && a == b; } std::printf("  gf8 %6.1f %s", t8, ok ? "bits same" : "BITS DIFFER"); }
+             for (int j = 0; j < 3; ++j) CK(cudaFree(y2[j]));
+         }
+         std::printf("\n");
+diff --git a/gf8.cuh b/gf8.cuh
+new file mode 100644
+index 0000000..70cf63e
+--- /dev/null
++++ b/gf8.cuh
+@@ -0,0 +1,36 @@
++namespace ink2 {
++// m10-opt: k_ctrl_gfx with 8 lanes an output column (4 a warp): lane j holds the products j, j + 8, j + 16, j + 24 of the 32 that
++// k_ctrl_gfx's lanes hold, adds them as its xor-16 and xor-8 steps would (p_j + p_j+16, p_j+8 + p_j+24, then the two), then shuffles
++// 4, 2, 1: the same additions in the same order, 3 shuffles instead of 5 and a quarter of the warps. grid (N / 32, controllers)
++__global__ void __launch_bounds__(256) k_ctrl_gf8(Ctl3 A, int T) {
++    const int lane = threadIdx.x & 31, g = lane >> 3, j = lane & 7, c = blockIdx.x * 32 + (threadIdx.x >> 5) * 4 + g, cj = blockIdx.y;
++    if (c >= N) return;
++    const float *Wg = A.Wg[cj] + (size_t) c * RANK, *Wf = A.Wf[cj] + (size_t) c * RANK, *g64 = A.g[cj], *x = A.x[cj], *m = A.m[cj];
++    float* y = A.y[cj];
++    float2 wg[4], wf[4];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        wg[q] = *(const float2*) (Wg + (j + 8 * q) * 2);
++        wf[q] = *(const float2*) (Wf + (j + 8 * q) * 2);
++    }
++    for (int t = 0; t < T; ++t) {
++        float pg[4], pf[4];
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const float2 gv = *(const float2*) (g64 + (size_t) t * RANK + (j + 8 * q) * 2);
++            pg[q] = wg[q].x * gv.x + wg[q].y * gv.y;
++            pf[q] = wf[q].x * gv.x + wf[q].y * gv.y;
++        }
++        float gp = (pg[0] + pg[2]) + (pg[1] + pg[3]), fp = (pf[0] + pf[2]) + (pf[1] + pf[3]);
++#pragma unroll
++        for (int o = 4; o; o >>= 1) {
++            gp += __shfl_xor_sync(0xffffffffu, gp, o);
++            fp += __shfl_xor_sync(0xffffffffu, fp, o);
++        }
++        if (j == 0) {
++            const float xv = x[(size_t) t * N + c];
++            y[(size_t) t * N + c] = (xv - tanhf(fp) * xv) + tanhf(gp) * m[(size_t) t * N + c];
++        }
++    }
++}
++}  // namespace ink2
+diff --git a/ink2_fuse.cuh b/ink2_fuse.cuh
+index e5e5ef7..b0bcd41 100644
+--- a/ink2_fuse.cuh
++++ b/ink2_fuse.cuh
+@@ -186,6 +186,40 @@ __global__ void __launch_bounds__(256) k_ctrl_downTW(Ctl3 A, int T) {
+         }
+     }
+ }
++// m10-opt: k_ctrl_gfx with 8 lanes an output column (4 a warp): lane j holds the products j, j + 8, j + 16, j + 24 of the 32 that
++// k_ctrl_gfx's lanes hold, adds them as its xor-16 and xor-8 steps would (p_j + p_j+16, p_j+8 + p_j+24, then the two), then shuffles
++// 4, 2, 1: the same additions in the same order, 3 shuffles instead of 5 and a quarter of the warps. grid (N / 32, controllers)
++__global__ void __launch_bounds__(256) k_ctrl_gf8(Ctl3 A, int T) {
++    const int lane = threadIdx.x & 31, g = lane >> 3, j = lane & 7, c = blockIdx.x * 32 + (threadIdx.x >> 5) * 4 + g, cj = blockIdx.y;
++    if (c >= N) return;
++    const float *Wg = A.Wg[cj] + (size_t) c * RANK, *Wf = A.Wf[cj] + (size_t) c * RANK, *g64 = A.g[cj], *x = A.x[cj], *m = A.m[cj];
++    float* y = A.y[cj];
++    float2 wg[4], wf[4];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        wg[q] = *(const float2*) (Wg + (j + 8 * q) * 2);
++        wf[q] = *(const float2*) (Wf + (j + 8 * q) * 2);
++    }
++    for (int t = 0; t < T; ++t) {
++        float pg[4], pf[4];
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const float2 gv = *(const float2*) (g64 + (size_t) t * RANK + (j + 8 * q) * 2);
++            pg[q] = wg[q].x * gv.x + wg[q].y * gv.y;
++            pf[q] = wf[q].x * gv.x + wf[q].y * gv.y;
++        }
++        float gp = (pg[0] + pg[2]) + (pg[1] + pg[3]), fp = (pf[0] + pf[2]) + (pf[1] + pf[3]);
++#pragma unroll
++        for (int o = 4; o; o >>= 1) {
++            gp += __shfl_xor_sync(0xffffffffu, gp, o);
++            fp += __shfl_xor_sync(0xffffffffu, fp, o);
++        }
++        if (j == 0) {
++            const float xv = x[(size_t) t * N + c];
++            y[(size_t) t * N + c] = (xv - tanhf(fp) * xv) + tanhf(gp) * m[(size_t) t * N + c];
++        }
++    }
++}
+ // k_ctrl_gf for the three controllers: grid (N / 8, 3)
+ __global__ void __launch_bounds__(256) k_ctrl_gfx(Ctl3 A, int T) {
+     const int c = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, j = blockIdx.y;
+diff --git a/ink2_v1.cu b/ink2_v1.cu
+index bb2a22b..ee1dd5c 100644
+--- a/ink2_v1.cu
++++ b/ink2_v1.cu
+@@ -268,6 +268,7 @@ struct Engine {
+     // m10-opt: the blocks the dense GEMVs (112) and the drafter GEMVs (224) aim for, set for 56 P100 SMs; an M10 die has 5
+     int t1tts_min = getenv("INK2_T1TTS") ? atoi(getenv("INK2_T1TTS")) : 0;   // m10-opt: windows of at least this many rows stage x in shared memory (0 off)
+     bool r32ldg = getenv("INK2_R32LDG") ? atoi(getenv("INK2_R32LDG")) != 0 : true;   // m10-opt: the router matrix reads x by __ldg
++    bool ctl_gf8 = getenv("INK2_CTL_GF8") ? atoi(getenv("INK2_CTL_GF8")) != 0 : true;   // m10-opt: gain and forget by k_ctrl_gf8 (same bits)
+     bool ctl_tw = getenv("INK2_CTL_TW") ? atoi(getenv("INK2_CTL_TW")) != 0 : true;   // m10-opt: controllers down by k_ctrl_downTW<4> (same bits)
+     bool ctl_tf = getenv("INK2_CTL_TF") ? atoi(getenv("INK2_CTL_TF")) != 0 : true;   // m10-opt: controllers down, grid T first
+     bool mts_on = getenv("INK2_MTS") ? atoi(getenv("INK2_MTS")) != 0 : true;   // m10-opt: k_fp4_mts for draft windows
+@@ -1375,14 +1376,14 @@ struct Engine {
+     }
+     void control(Card& K, const LW& L, int j, const float* x, const float* m, float* out, int T) {
+         if (fuse && !stare && !dumping) {   // p4e: the rms of x and m inside the down projection (p6b: T rows)
+-            if (ctl_tw) {   // m10-opt: one controller through the three-controller kernel (grid y = 1)
+-                Ctl3 A1{};
+-                A1.W[0] = L.c_down[j], A1.x[0] = x, A1.m[0] = m, A1.g[0] = K.g64;
+-                k_ctrl_downTW<4><<<dim3(RANK / 4, 1), 256, 0, K.st>>>(A1, T);
+-            } else if (T == 1) k_ctrl_down1<<<RANK, 256, 0, K.st>>>(L.c_down[j], x, m, K.g64);
++            Ctl3 A1{};   // m10-opt: one controller through the three-controller kernels (grid y = 1)
++            A1.W[0] = L.c_down[j], A1.Wg[0] = L.c_gain[j], A1.Wf[0] = L.c_forget[j], A1.x[0] = x, A1.m[0] = m, A1.g[0] = K.g64, A1.y[0] = out;
++            if (ctl_tw) k_ctrl_downTW<4><<<dim3(RANK / 4, 1), 256, 0, K.st>>>(A1, T);
++            else if (T == 1) k_ctrl_down1<<<RANK, 256, 0, K.st>>>(L.c_down[j], x, m, K.g64);
+             else if (ctl_tf) k_ctrl_downT<<<dim3(T, RANK), 256, 0, K.st>>>(L.c_down[j], x, m, K.g64, 1);   // m10-opt
+             else k_ctrl_downT<<<dim3(RANK, T), 256, 0, K.st>>>(L.c_down[j], x, m, K.g64);
+-            k_ctrl_gf<<<N / 8, 256, 0, K.st>>>(L.c_gain[j], L.c_forget[j], K.g64, x, m, N, out, T);
++            if (ctl_gf8) k_ctrl_gf8<<<dim3(N / 32, 1), 256, 0, K.st>>>(A1, T);   // m10-opt
++            else k_ctrl_gf<<<N / 8, 256, 0, K.st>>>(L.c_gain[j], L.c_forget[j], K.g64, x, m, N, out, T);
+             return;
+         }
+         k_ctrl_in<<<T, 256, 0, K.st>>>(x, m, N, K.xm);
+@@ -1457,7 +1458,8 @@ struct Engine {
+             else if (T == 1) k_ctrl_down1x<<<dim3(RANK, 3), 256, 0, K.st>>>(A);
+             else if (ctl_tf) k_ctrl_downTx<<<dim3(T, RANK, 3), 256, 0, K.st>>>(A, 1);   // m10-opt: the same sums, each weight row once from DRAM
+             else k_ctrl_downTx<<<dim3(RANK, T, 3), 256, 0, K.st>>>(A);
+-            k_ctrl_gfx<<<dim3(N / 8, 3), 256, 0, K.st>>>(A, T);
++            if (ctl_gf8) k_ctrl_gf8<<<dim3(N / 32, 3), 256, 0, K.st>>>(A, T);   // m10-opt: 8 lanes a column, same sums
++            else k_ctrl_gfx<<<dim3(N / 8, 3), 256, 0, K.st>>>(A, T);
+             for (int j = 0; j < 3; ++j) xin[j] = K.XC[j];
+         } else if (loop) {
+             for (int j = 0; j < 3; ++j) {
+-- 
+2.56.1
+

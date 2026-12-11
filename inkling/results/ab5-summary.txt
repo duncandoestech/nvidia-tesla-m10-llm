@@ -1,0 +1,5 @@
+== ds (-e INK2_DRAFTER=dspark -e INK2_SPLIT_BLOCKS=10)
+  ds-r1 fresh write 19.3 read 27.9 draft 393/726
+PROF drafter calls 782, 13.659 ms a call; DSpark block 11.176 ms (4.0 rows), 1.74 steps a call at 1.424 ms
+PROF T=2-4 steps 396 gpu 79.079 ms/step, before-step gap 14.524 ms | embed 0.031 | mix+ctl 7.833 | norms 0.656 | qkv 8.4
+ab5 DONE

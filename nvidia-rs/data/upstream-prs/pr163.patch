@@ -1,0 +1,1559 @@
+From aa4e6d8d93d01bc7bdeb5baac868f61c1d79dad7 Mon Sep 17 00:00:00 2001
+From: root <root@scl-ubuntu-01>
+Date: Tue, 1 Dec 2026 21:48:17 -0300
+Subject: [PATCH 1/3] rmapi: serve the recorded GM206 class list, CE caps, GR
+ controls, and FIFO engine topology
+
+The GV100 recordings behind CMD_CLASS_LIST (0x800292), CMD_CE_ALL_CAPS,
+CMD_GR_INFO / CMD_GR_CAPS_V2 / CMD_GR_GLOBAL_SM_ORDER, and the FIFO engine
+topology controls are wrong (not merely unavailable) on the GM206, so
+cuInit ends at CUDA_ERROR_NO_DEVICE with class list 0x800292 returning
+NOT_SUPPORTED (0x56): the display-fuse read that feeds class_stage() is
+not established on this chip, and the GR values describe 16-SM Volta.
+
+Record every one of these controls from stock 580.159.04 on the GM206
+(GTX 960, PCI 10de:1401) inside the QEMU/KVM VFIO guest, and serve the
+recordings as-is behind an is_gm206() branch per chip (GM200/GM204 keep
+the GV100 path until they are recorded themselves):
+
+- providers/class_db_gm206.rs: constructed and swept class lists
+- providers/ce_gm206.rs: CE all-engine caps
+- providers/gr_gm206.rs: GR info, caps v2, global SM order (8 SMs)
+- providers/engines_gm206.rs: FIFO engine/runlist topology
+- gpu.rs: per-chip dispatch for the six controls
+- gpu_tests.rs: GM206 rows serving the exact recorded bytes for each
+  control, plus a GV100 fixture pinning the old path
+
+On the GM206 this takes cuInit from CUDA_ERROR_NO_DEVICE (rc=100) to
+CUDA_SUCCESS with cuDeviceGetCount n=1 (26 attributes, 15.7 GiB reported).
+---
+ src/nvidia/src/rmapi/gpu.rs                   | 282 ++++++++++----
+ src/nvidia/src/rmapi/gpu_tests.rs             | 348 ++++++++++++++++++
+ src/nvidia/src/rmapi/providers/ce_gm206.rs    |  64 ++++
+ .../src/rmapi/providers/class_db_gm206.rs     | 106 ++++++
+ .../src/rmapi/providers/engines_gm206.rs      |  65 ++++
+ src/nvidia/src/rmapi/providers/gr_gm206.rs    | 286 ++++++++++++++
+ src/nvidia/src/rmapi/providers/mod.rs         |  10 +-
+ 7 files changed, 1088 insertions(+), 73 deletions(-)
+ create mode 100644 src/nvidia/src/rmapi/providers/ce_gm206.rs
+ create mode 100644 src/nvidia/src/rmapi/providers/class_db_gm206.rs
+ create mode 100644 src/nvidia/src/rmapi/providers/engines_gm206.rs
+ create mode 100644 src/nvidia/src/rmapi/providers/gr_gm206.rs
+
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 17ba1fb1..a45b026c 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -66,7 +66,11 @@ use crate::rmapi::ctrl_ext9;
+ use crate::rmapi::event;
+ use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
+ use crate::rmapi::providers::bif::{self, Atomics};
++use crate::rmapi::providers::ce_gm206;
+ use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
++use crate::rmapi::providers::class_db_gm206;
++use crate::rmapi::providers::engines_gm206;
++use crate::rmapi::providers::gr_gm206;
+ use crate::rmapi::providers::kernel_bus::{self, Chipset};
+ use crate::rmapi::providers::kernel_ce::{self, CeMapping};
+ use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
+@@ -2727,6 +2731,13 @@ impl GpuFacts {
+         let [architecture, implementation, _] = self.arch();
+         (architecture, implementation) == (0x140, 0)
+     }
++    /// The GM206 (Maxwell 2, HAL `0x1c`): architecture `0x12`, implementation `0x06`, the
++    /// chip `providers::class_db_gm206` was recorded on. GM200 and GM204 are `0x12` with
++    /// another implementation and keep the GV100 path until they are recorded themselves.
++    pub fn is_gm206(&self) -> bool {
++        let [architecture, implementation, _] = self.arch();
++        (architecture, implementation) == (0x120, 0x06)
++    }
+     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
+     pub fn is_ga10x(&self) -> bool {
+         let [architecture, implementation, _] = self.arch();
+@@ -3468,6 +3479,21 @@ pub fn class_list(stage: Stage, params: &mut [u8]) -> NvStatus {
+     }
+ }
+ 
++/// 0x800292 on the GM206: the recorded class list of `providers::class_db_gm206`, in the
++/// same shape as [`class_list`]. The GV100 stage there needs a display fuse this driver
++/// does not read on Maxwell, so the recording is served as-is.
++pub fn gm206_class_list(params: &mut [u8]) -> NvStatus {
++    put(params, 0, class_db::CLASS_LIST_CAPACITY);
++    let (head, list) = params.split_at_mut(4);
++    match class_db_gm206::class_list(class_db::CLASS_LIST_CAPACITY, list) {
++        Ok(count) => {
++            head.copy_from_slice(&count.to_le_bytes());
++            status::OK
++        }
++        Err(st) => st,
++    }
++}
++
+ /// 0x801402 `NV0080_CTRL_CMD_HOST_GET_CAPS_V2` (3 bytes) of a one-GPU device.
+ pub fn host_caps(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
+     params[..kernel_bus::HOST_CAPS_BYTES]
+@@ -5854,10 +5880,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 );
+                 status::OK
+             }
+-            CMD_CE_ALL_CAPS => match gpu.ce {
+-                CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
+-                _ => status::NOT_SUPPORTED,
+-            },
++            CMD_CE_ALL_CAPS => {
++                if gpu.is_gm206() {
++                    // The GM206 recording of `providers::ce_gm206`.
++                    ce_gm206::ce_all_caps(params)
++                } else {
++                    match gpu.ce {
++                        CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
++                        _ => status::NOT_SUPPORTED,
++                    }
++                }
++            }
+             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
+             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
+             // +0x08 + 16*i and +0x10 + 16*i.
+@@ -5966,18 +5999,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
+                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
+             }
+-            CMD_GR_INFO => match &gpu.gr_fs {
+-                Some(fs) => gr_info(fs, params, self.nested),
+-                None => status::NOT_SUPPORTED,
+-            },
+-            CMD_GR_CAPS_V2 => match &gpu.gr_fs {
+-                Some(_) => gr_caps_v2(params),
+-                None => status::NOT_SUPPORTED,
+-            },
+-            CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
+-                Some(fs) => gr_global_sm_order(fs, params),
+-                None => status::NOT_SUPPORTED,
+-            },
++            CMD_GR_INFO => {
++                if gpu.is_gm206() {
++                    // The GM206 recording of `providers::gr_gm206`; the GV100 values
++                    // below are wrong for this chip, not merely unavailable.
++                    gr_gm206::gr_info(params, self.nested)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => gr_info(fs, params, self.nested),
++                        None => status::NOT_SUPPORTED,
++                    }
++                }
++            }
++            CMD_GR_CAPS_V2 => {
++                if gpu.is_gm206() {
++                    // The GM206 recording of `providers::gr_gm206`.
++                    gr_gm206::caps(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(_) => gr_caps_v2(params),
++                        None => status::NOT_SUPPORTED,
++                    }
++                }
++            }
++            CMD_GR_GLOBAL_SM_ORDER => {
++                if gpu.is_gm206() {
++                    // The GM206 recording of `providers::gr_gm206`: its header is not
++                    // what the GV100 loop over floorsweeping builds (8 SMs, not 16).
++                    gr_gm206::global_sm_order(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => gr_global_sm_order(fs, params),
++                        None => status::NOT_SUPPORTED,
++                    }
++                }
++            }
+             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
+                 let compute_mode = get(params, 12);
+                 if compute_mode > 2 {
+@@ -6014,34 +6070,57 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             // 0x2080182c `_nv057466rm` -> `_nv039109rm` [A]: unconditionally returns NOT_SUPPORTED (0x56).
+             CMD_BUS_SET_KBIF_PCIE_GEN => status::NOT_SUPPORTED,
+             // 0x2080122a `_nv058170rm` [D]: active GPC mask at +0x10.
+-            CMD_GR_GPC_MASK => match &gpu.gr_fs {
+-                Some(fs) => {
+-                    put(params, 0x10, fs.gpc_mask);
+-                    status::OK
++            CMD_GR_GPC_MASK => {
++                if gpu.is_gm206() {
++                    // Recorded active GPC mask of `providers::gr_gm206`.
++                    gr_gm206::gpc_mask(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => {
++                            put(params, 0x10, fs.gpc_mask);
++                            status::OK
++                        }
++                        None => status::NOT_SUPPORTED,
++                    }
+                 }
+-                None => status::NOT_SUPPORTED,
+-            },
++            }
+             // 0x20800137 `_nv057803rm` [A]: forwards to 0x2080122a and writes gpcMask at +0x0.
+-            CMD_GPU_GET_FERMI_GPC_INFO => match &gpu.gr_fs {
+-                Some(fs) => {
+-                    put(params, 0, fs.gpc_mask);
+-                    status::OK
++            CMD_GPU_GET_FERMI_GPC_INFO => {
++                if gpu.is_gm206() {
++                    // Recorded: only the 4-byte block is accepted, and it answers `GPC_MASK`.
++                    gr_gm206::gpc_info(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => {
++                            put(params, 0, fs.gpc_mask);
++                            status::OK
++                        }
++                        None => status::NOT_SUPPORTED,
++                    }
+                 }
+-                None => status::NOT_SUPPORTED,
+-            },
++            }
+             // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
+-            CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
+-                Some(fs) => {
+-                    let gpc_id = get(params, 0);
+-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
+-                        put(params, 4, fs.tpc_masks[gpc_id as usize]);
+-                        status::OK
+-                    } else {
+-                        status::INVALID_ARGUMENT
++            CMD_GPU_GET_FERMI_TPC_INFO => {
++                if gpu.is_gm206() {
++                    // Recorded: never raises in the probed range; gpcId 2..=8 answer `0x0`.
++                    gr_gm206::tpc_info(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => {
++                            let gpc_id = get(params, 0);
++                            if gpc_id < fs.gpc_mask.count_ones()
++                                && (gpc_id as usize) < fs.tpc_masks.len()
++                            {
++                                put(params, 4, fs.tpc_masks[gpc_id as usize]);
++                                status::OK
++                            } else {
++                                status::INVALID_ARGUMENT
++                            }
++                        }
++                        None => status::NOT_SUPPORTED,
+                     }
+                 }
+-                None => status::NOT_SUPPORTED,
+-            },
++            }
+             // 0x20800143 `_nv057903rm` [A]: 1 sets GPU+0x1e38=1, 2 clears it, else INVALID_ARGUMENT.
+             CMD_GPU_SET_COMPUTE_PROHIBITED => match get(params, 0) {
+                 1 => {
+@@ -6074,22 +6153,38 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
+             CMD_GPU_SET_FB_422 => status::OK,
+             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
+-            CMD_GR_TPC_MASK => match &gpu.gr_fs {
+-                Some(fs) => {
+-                    let gpc_id = get(params, 0x10);
+-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
+-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+-                        status::OK
+-                    } else {
+-                        status::INVALID_ARGUMENT
++            CMD_GR_TPC_MASK => {
++                if gpu.is_gm206() {
++                    // Recorded per-GPC TPC masks of `providers::gr_gm206`.
++                    gr_gm206::tpc_mask(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => {
++                            let gpc_id = get(params, 0x10);
++                            if gpc_id < fs.gpc_mask.count_ones()
++                                && (gpc_id as usize) < fs.tpc_masks.len()
++                            {
++                                put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
++                                status::OK
++                            } else {
++                                status::INVALID_ARGUMENT
++                            }
++                        }
++                        None => status::NOT_SUPPORTED,
+                     }
+                 }
+-                None => status::NOT_SUPPORTED,
+-            },
+-            CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
+-                Some(fs) => grmgr_fs_info(fs, params),
+-                None => status::NOT_SUPPORTED,
+-            },
++            }
++            CMD_GRMGR_FS_INFO => {
++                if gpu.is_gm206() {
++                    // The GV100 query loop over the recorded GM206 floorsweeping.
++                    gr_gm206::fs_info(params)
++                } else {
++                    match &gpu.gr_fs {
++                        Some(fs) => grmgr_fs_info(fs, params),
++                        None => status::NOT_SUPPORTED,
++                    }
++                }
++            }
+             // The handler clears the block and the GV100 bus object adds nothing.
+             CMD_C2C_INFO | CMD_GSP_FEATURES => {
+                 clear(params);
+@@ -6107,28 +6202,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 params[0x3d8] = 0;
+                 status::OK
+             }
+-            CMD_CLASS_LIST => match gpu.class_stage() {
+-                Some(stage) => class_list(stage, params),
+-                // The sweep ran but the display fuse was never read from the GPU.
+-                None => status::NOT_SUPPORTED,
+-            },
+-            0x80_0201 => match gpu.class_stage() {
+-                Some(stage) => {
+-                    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
++            // On the GM206 the answer is the recording of `providers::class_db_gm206`;
++            // the stage below needs a display fuse read only on GV100.
++            CMD_CLASS_LIST => {
++                if gpu.is_gm206() {
++                    gm206_class_list(params)
++                } else {
++                    match gpu.class_stage() {
++                        Some(stage) => class_list(stage, params),
++                        // The sweep ran but the display fuse was never read from the GPU.
++                        None => status::NOT_SUPPORTED,
++                    }
++                }
++            }
++            0x80_0201 => {
++                let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
++                if gpu.is_gm206() {
++                    // The GM206 recording of `providers::class_db_gm206`, counted and
++                    // copied with the same semantics as the stage below.
+                     if list_ptr == 0 {
+-                        let mut count = 0u32;
+-                        let mut prev = 0u32;
+-                        for (cls, _) in class_db::records(stage) {
+-                            if cls != prev {
+-                                count += 1;
+-                                prev = cls;
+-                            }
+-                        }
+-                        put(params, 0, count);
++                        put(params, 0, class_db_gm206::dedup_count());
+                         status::OK
+                     } else {
+                         let cap = get(params, 0);
+-                        match class_db::class_list(stage, cap, self.nested) {
++                        match class_db_gm206::class_list(cap, self.nested) {
+                             Ok(count) => {
+                                 put(params, 0, count);
+                                 status::OK
+@@ -6136,9 +6233,36 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                             Err(st) => st,
+                         }
+                     }
++                } else {
++                    match gpu.class_stage() {
++                        Some(stage) => {
++                            if list_ptr == 0 {
++                                let mut count = 0u32;
++                                let mut prev = 0u32;
++                                for (cls, _) in class_db::records(stage) {
++                                    if cls != prev {
++                                        count += 1;
++                                        prev = cls;
++                                    }
++                                }
++                                put(params, 0, count);
++                                status::OK
++                            } else {
++                                let cap = get(params, 0);
++                                match class_db::class_list(stage, cap, self.nested) {
++                                    Ok(count) => {
++                                        put(params, 0, count);
++                                        status::OK
++                                    }
++                                    Err(st) => st,
++                                }
++                            }
++                        }
++                        // The sweep ran but the display fuse was never read from the GPU.
++                        None => status::NOT_SUPPORTED,
++                    }
+                 }
+-                None => status::NOT_SUPPORTED,
+-            },
++            }
+             0x80_1713 => {
+                 if params.len() < 2 {
+                     return status::INVALID_PARAM_STRUCT;
+@@ -6188,11 +6312,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+             CMD_ENGINES => {
+                 let stage = gpu.engine_stage();
++                let gm206 = gpu.is_gm206();
+                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
+                 // fails for a GPU that gpumgrGetGpu no longer returns.
+                 if self.gpus.instance_of(entry.gpu_id).is_none() {
+                     return status::INVALID_DEVICE;
+                 }
++                if gm206 {
++                    // The GM206 recording of `providers::engines_gm206`: the stage above
++                    // is `None` on this chip, so the GV100 derivation cannot answer.
++                    return engines_gm206::engines(params);
++                }
+                 match stage {
+                     Some(stage) => kernel_ce::engines(stage, params),
+                     // The copy-engine registers were never read from the GPU.
+@@ -6385,6 +6515,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 if params.len() < 8 {
+                     return NvStatus(0x3a);
+                 }
++                if gpu.is_gm206() {
++                    // Recorded: same range as GV100, but the value is 0x4 — not a TPC mask.
++                    return gr_gm206::zcull_mask(params);
++                }
+                 let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
+                     gpc_mask: 0x3f,
+                     tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+@@ -6402,6 +6536,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                 if params.len() < 8 {
+                     return NvStatus(0x3a);
+                 }
++                if gpu.is_gm206() {
++                    // Recorded: 0xf / 0x0 in range, boundary at gpcId 6 — not GV100's 0x7 at 2.
++                    return gr_gm206::zcull_pes_info(params);
++                }
+                 let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
+                     gpc_mask: 0x3f,
+                     tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index b3a636d0..ad46950c 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -2927,6 +2927,354 @@ fn status_code_escape_tracks_adapter_state() {
+     assert_eq!(query(&mut node, 0, 0xb3, 0), (0, status::OK.0));
+ }
+ 
++#[test]
++fn gm206_class_list_serves_the_recording_and_leaves_gv100_alone() {
++    use super::providers::class_db_gm206;
++
++    // PMC_BOOT_0 of the recorded card: architecture 0x12 in bits 28:24, implementation
++    // 0x06 in bits 23:20 — the tuple `hardware::chip_dispatch` matched against
++    // PMC_BOOT_42 when the bring-up selected HAL index 0x1c for this GTX 960.
++    let facts = GpuFacts::new(0x1260_00a1, 0x1401_10de, 0x3202_1462, 0xa1);
++    assert_eq!(facts.arch(), [0x120, 0x06, 0xa1]);
++    assert!(facts.is_gm206());
++    assert!(!v100(0).facts.unwrap().is_gm206());
++
++    fn gm206(minor: u32) -> Gpu {
++        Gpu {
++            card: CardInfo {
++                valid: 0,
++                pci_info: PciInfo {
++                    domain: 0,
++                    bus: 0x29,
++                    slot: 0,
++                    function: 0,
++                    vendor_id: 0x10de,
++                    device_id: 0x1401,
++                },
++                gpu_id: 0x2900,
++                interrupt_line: 0x29,
++                reg_address: 0x1200_0000,
++                reg_size: 0x100_0000,
++                fb_address: 0x4100_0000,
++                fb_size: 0x8000_0000,
++                minor_number: minor,
++                dev_name: [0; 10],
++            },
++            extra: 0,
++            excluded: false,
++            attached: None,
++            facts: Some(GpuFacts::new(0x1260_00a1, 0x1401_10de, 0x3202_1462, 0xa1)),
++            opens: 0,
++        }
++    }
++
++    let mut node = Box::new(Node::new());
++    node.gpus.add(gm206(0)).unwrap();
++    node.gpu_open(0).unwrap();
++    let who = caller(0, false, 1);
++    let client = root(&mut node, &who);
++    let block = device_block(client);
++    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
++    assert_eq!(res, 0);
++    let (res_sub, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
++    assert_eq!(res_sub, 0);
++
++    let ctrl = |node: &mut Node, cmd: u32, object: u32, params: &mut Vec<u8>| -> u32 {
++        let mut req = [0u8; 0x20];
++        req[0..4].copy_from_slice(&client.to_le_bytes());
++        req[4..8].copy_from_slice(&object.to_le_bytes());
++        req[8..12].copy_from_slice(&cmd.to_le_bytes());
++        let ptr: u64 = if params.is_empty() { 0 } else { 0x1000 };
++        req[16..24].copy_from_slice(&ptr.to_le_bytes());
++        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
++        let call = Call {
++            caller: who,
++            escape: escape::RM_CONTROL,
++            control_node: true,
++        };
++        let (rc, top) = escape_call(node, &call, &req, params);
++        assert_eq!(rc, 0);
++        word(&top, 28)
++    };
++
++    // 0x800292: the recording, byte for byte — recorded from stock 580.159.04 on the
++    // GM206 (target/gm206-classlist-stock.txt), the state cuInit sees.
++    let mut list = std::vec![0xffu8; 804];
++    assert_eq!(
++        ctrl(&mut node, CMD_CLASS_LIST, device, &mut list),
++        status::OK.0
++    );
++    assert_eq!(word(&list, 0), class_db_gm206::SWEPT.len() as u32);
++    for (index, &class) in class_db_gm206::SWEPT.iter().enumerate() {
++        assert_eq!(word(&list, 4 + 4 * index), class, "class #{index}");
++    }
++    assert_eq!(word(&list, 4), 0x0000_000f);
++    assert_eq!(word(&list, 4 + 4 * 100), 0x0000_00de);
++
++    // 0x800201, count only (list pointer 0): the same recording's count.
++    let mut count_only = std::vec![0xffu8; 16];
++    count_only[8..16].fill(0);
++    assert_eq!(
++        ctrl(&mut node, 0x80_0201, device, &mut count_only),
++        status::OK.0
++    );
++    assert_eq!(word(&count_only, 0), 101);
++
++    // 0x20800170: the recorded engine list, with nothing written past it.
++    use super::providers::engines_gm206;
++    let mut engines = std::vec![0xa5u8; engines_gm206::ENGINES_BYTES];
++    assert_eq!(
++        ctrl(&mut node, CMD_ENGINES, subdevice, &mut engines),
++        status::OK.0
++    );
++    assert_eq!(word(&engines, 0), engines_gm206::TYPES.len() as u32);
++    for (index, &kind) in engines_gm206::TYPES.iter().enumerate() {
++        assert_eq!(word(&engines, 4 + 4 * index), kind, "engine #{index}");
++    }
++    assert_eq!(
++        word(&engines, 4 + 4 * engines_gm206::TYPES.len()),
++        0xa5a5_a5a5
++    );
++
++    // The floorsweeping-gated family, each answered from the recording
++    // (`providers::gr_gm206`, `providers::ce_gm206`), on the subdevice the way
++    // cuInit addresses them.
++    use super::providers::{ce_gm206, gr_gm206};
++
++    let mut gpc = std::vec![0u8; 24];
++    assert_eq!(
++        ctrl(&mut node, CMD_GR_GPC_MASK, subdevice, &mut gpc),
++        status::OK.0
++    );
++    assert_eq!(word(&gpc, 0x10), gr_gm206::GPC_MASK);
++    assert_eq!(word(&gpc, 0x14), 0); // nothing else written
++
++    for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f)] {
++        let mut tpc = std::vec![0u8; 24];
++        tpc[0x10..0x14].copy_from_slice(&gpc_id.to_le_bytes());
++        assert_eq!(
++            ctrl(&mut node, CMD_GR_TPC_MASK, subdevice, &mut tpc),
++            status::OK.0
++        );
++        assert_eq!(word(&tpc, 0x14), expected, "gpcId {gpc_id}");
++    }
++    let mut tpc = std::vec![0u8; 24];
++    tpc[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // only two GPCs are active
++    assert_eq!(
++        ctrl(&mut node, CMD_GR_TPC_MASK, subdevice, &mut tpc),
++        status::INVALID_ARGUMENT.0
++    );
++
++    let mut caps = std::vec![0u8; 48];
++    assert_eq!(
++        ctrl(&mut node, CMD_GR_CAPS_V2, subdevice, &mut caps),
++        status::OK.0
++    );
++    assert_eq!(
++        (word(&caps, 0), word(&caps, 0x14), word(&caps, 0x28)),
++        (0x0000_62b0, 0x0000_8005, 0x0000_0001)
++    );
++    assert_eq!(word(&caps, 0x18), 0); // untouched, and the caller sent zero
++
++    let mut order = std::vec![0x5au8; 0x2418];
++    assert_eq!(
++        ctrl(&mut node, CMD_GR_GLOBAL_SM_ORDER, subdevice, &mut order),
++        status::OK.0
++    );
++    assert_eq!(word(&order, 16), 0x0001_0000);
++    assert_eq!(word(&order, 140), 0x0003_0000);
++    assert_eq!(word(&order, 0x2400), 0x0008_0008); // 8 SMs, 8 TPCs
++    assert_eq!(word(&order, 144), 0x5a5a_5a5a); // per-SM area untouched
++
++    // The two queries cuInit sends (capture seq 62): type 2 on gpcId 0 and 1.
++    let mut fs = std::vec![0u8; 1928];
++    fs[0..2].copy_from_slice(&2u16.to_le_bytes());
++    fs[8..10].copy_from_slice(&2u16.to_le_bytes());
++    fs[16..20].copy_from_slice(&0u32.to_le_bytes());
++    fs[28..30].copy_from_slice(&2u16.to_le_bytes());
++    fs[36..40].copy_from_slice(&1u32.to_le_bytes());
++    assert_eq!(
++        ctrl(&mut node, CMD_GRMGR_FS_INFO, subdevice, &mut fs),
++        status::OK.0
++    );
++    assert_eq!(word(&fs, 12), 0); // query 0 status
++    assert_eq!(word(&fs, 32), 0); // query 1 status
++    assert_eq!(word(&fs, 40), 1); // logical id of gpcId 1
++
++    let mut ce = std::vec![0xddu8; 136];
++    assert_eq!(
++        ctrl(&mut node, CMD_CE_ALL_CAPS, subdevice, &mut ce),
++        status::OK.0
++    );
++    assert_eq!((word(&ce, 0), word(&ce, 4)), (0x0360_0360, 0x361));
++    assert_eq!(word(&ce, 0x80), 7);
++    assert_eq!(word(&ce, 8), 0); // the block was cleared
++    assert_eq!(ce.len(), ce_gm206::CAPS.len() * 4);
++
++    // The floorsweeping family that had no per-chip arm until now, each answered from the
++    // recording (`target/gm206-fs-stock.txt`, `-stock2.txt`, `-stock3.txt`).
++    let mut gpc_info = std::vec![0xffu8; 4];
++    assert_eq!(
++        ctrl(
++            &mut node,
++            CMD_GPU_GET_FERMI_GPC_INFO,
++            subdevice,
++            &mut gpc_info
++        ),
++        status::OK.0
++    );
++    assert_eq!(word(&gpc_info, 0), gr_gm206::GPC_MASK);
++    // Every other parameter size is refused and left unwritten.
++    let mut gpc_info8 = std::vec![0xffu8; 8];
++    assert_eq!(
++        ctrl(
++            &mut node,
++            CMD_GPU_GET_FERMI_GPC_INFO,
++            subdevice,
++            &mut gpc_info8
++        ),
++        status::INVALID_ARGUMENT.0
++    );
++    assert_eq!(word(&gpc_info8, 0), 0xffff_ffff);
++
++    // 0x20800138: 0xf for the two active GPCs, 0x0 past them, and status 0x0 throughout —
++    // unlike the GV100 arm, which raises past the active mask.
++    for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f), (2, 0), (5, 0), (8, 0)] {
++        let mut tpc = std::vec![0xa5u8; 8];
++        tpc[0..4].copy_from_slice(&gpc_id.to_le_bytes());
++        assert_eq!(
++            ctrl(&mut node, CMD_GPU_GET_FERMI_TPC_INFO, subdevice, &mut tpc),
++            status::OK.0,
++            "gpcId {gpc_id}"
++        );
++        assert_eq!(word(&tpc, 4), expected, "gpcId {gpc_id}");
++    }
++
++    // 0x20801234: the recorded 0x4 in range — neither the GV100 fallback's 0x7f nor a TPC
++    // mask — and INVALID_ARGUMENT past the active mask, which is the GV100 range.
++    for gpc_id in 0u32..2 {
++        let mut zc = std::vec![0xa5u8; 8];
++        zc[0..4].copy_from_slice(&gpc_id.to_le_bytes());
++        assert_eq!(
++            ctrl(&mut node, CMD_GR_ZCULL_MASK, subdevice, &mut zc),
++            status::OK.0,
++            "gpcId {gpc_id}"
++        );
++        assert_eq!(word(&zc, 4), gr_gm206::ZCULL_MASK_VALUE);
++        assert_eq!(word(&zc, 0), gpc_id);
++    }
++    let mut zc = std::vec![0xa5u8; 8];
++    zc[0..4].copy_from_slice(&2u32.to_le_bytes());
++    assert_eq!(
++        ctrl(&mut node, CMD_GR_ZCULL_MASK, subdevice, &mut zc),
++        status::INVALID_ARGUMENT.0
++    );
++    assert_eq!(word(&zc, 4), 0xa5a5_a5a5); // untouched
++
++    // 0x20800139 and 0x20801237 answered identically on silicon: 0xf / 0x0 in range, the
++    // cut-off at gpcId 6 (5 answers, 6 does not), and nothing written when refused.
++    for cmd in [CMD_GPU_GET_FERMI_ZCULL_INFO, CMD_GR_PES_MASK] {
++        for (gpc_id, expected) in [(0u32, 0x0fu32), (1, 0x0f), (2, 0), (5, 0)] {
++            let mut p = std::vec![0xa5u8; 8];
++            p[0..4].copy_from_slice(&gpc_id.to_le_bytes());
++            assert_eq!(
++                ctrl(&mut node, cmd, subdevice, &mut p),
++                status::OK.0,
++                "cmd {cmd:#x} gpcId {gpc_id}"
++            );
++            assert_eq!(word(&p, 4), expected, "cmd {cmd:#x} gpcId {gpc_id}");
++        }
++        let mut p = std::vec![0xa5u8; 8];
++        p[0..4].copy_from_slice(&6u32.to_le_bytes());
++        assert_eq!(
++            ctrl(&mut node, cmd, subdevice, &mut p),
++            status::INVALID_ARGUMENT.0,
++            "cmd {cmd:#x}"
++        );
++        assert_eq!(word(&p, 4), 0xa5a5_a5a5, "cmd {cmd:#x}");
++    }
++
++    // A GV100 fixture keeps today's answer: the sweep ran, the display fuse was never
++    // read, so the GV100 stage stays NOT_SUPPORTED.
++    let mut gv100 = Box::new(Node::new());
++    gv100.gpus.add(v100(0)).unwrap();
++    gv100.gpu_open(0).unwrap();
++    let who2 = caller(0, false, 1);
++    let client2 = root(&mut gv100, &who2);
++    let (res2, device2) = alloc(
++        &mut gv100,
++        &who2,
++        client2,
++        CLASS_DEVICE,
++        &device_block(client2),
++    );
++    assert_eq!(res2, 0);
++    // The four floorsweeping controls are registered under the subdevice's export table
++    // (internal class 0x4b01b3, `control_table::object_method`), which the device class
++    // does not inherit — so they are issued on a subdevice, the way cuInit addresses them.
++    let (res_sub2, subdevice2) = alloc(&mut gv100, &who2, device2, CLASS_SUBDEVICE, &[0; 4]);
++    assert_eq!(res_sub2, 0);
++    let mut gv_list = std::vec![0xffu8; 804];
++    let ctrl2 = |node: &mut Node, object: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
++        let mut req = [0u8; 0x20];
++        req[0..4].copy_from_slice(&client2.to_le_bytes());
++        req[4..8].copy_from_slice(&object.to_le_bytes());
++        req[8..12].copy_from_slice(&cmd.to_le_bytes());
++        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
++        let call = Call {
++            caller: who2,
++            escape: escape::RM_CONTROL,
++            control_node: true,
++        };
++        let (rc, top) = escape_call(node, &call, &req, params);
++        assert_eq!(rc, 0);
++        word(&top, 28)
++    };
++    assert_eq!(
++        ctrl2(&mut gv100, device2, CMD_CLASS_LIST, &mut gv_list),
++        status::NOT_SUPPORTED.0
++    );
++
++    // The four newly-branched controls keep their GV100 answers: the fuse-gated pair stays
++    // NOT_SUPPORTED on a fixture whose display fuse was never read, and the pair with a
++    // floorsweeping fallback keeps writing the fallback it wrote before.
++    let mut gv_gpc_info = std::vec![0xffu8; 4];
++    assert_eq!(
++        ctrl2(
++            &mut gv100,
++            subdevice2,
++            CMD_GPU_GET_FERMI_GPC_INFO,
++            &mut gv_gpc_info
++        ),
++        status::NOT_SUPPORTED.0
++    );
++    let mut gv_tpc_info = std::vec![0xffu8; 8];
++    assert_eq!(
++        ctrl2(
++            &mut gv100,
++            subdevice2,
++            CMD_GPU_GET_FERMI_TPC_INFO,
++            &mut gv_tpc_info
++        ),
++        status::NOT_SUPPORTED.0
++    );
++    let mut gv_zc = std::vec![0xa5u8; 8];
++    gv_zc[0..4].copy_from_slice(&0u32.to_le_bytes()); // gpcId 0, el prefill solo en el resto
++    assert_eq!(
++        ctrl2(&mut gv100, subdevice2, CMD_GR_ZCULL_MASK, &mut gv_zc),
++        status::OK.0
++    );
++    assert_eq!(word(&gv_zc, 4), 0x7f);
++    let mut gv_pes = std::vec![0xa5u8; 8];
++    gv_pes[0..4].copy_from_slice(&0u32.to_le_bytes());
++    assert_eq!(
++        ctrl2(&mut gv100, subdevice2, CMD_GR_PES_MASK, &mut gv_pes),
++        status::OK.0
++    );
++    assert_eq!(word(&gv_pes, 4), 0x7);
++}
++
+ #[test]
+ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
+     use crate::rmapi::nvml_ctrl;
+diff --git a/src/nvidia/src/rmapi/providers/ce_gm206.rs b/src/nvidia/src/rmapi/providers/ce_gm206.rs
+new file mode 100644
+index 00000000..dfa40b49
+--- /dev/null
++++ b/src/nvidia/src/rmapi/providers/ce_gm206.rs
+@@ -0,0 +1,64 @@
++//! 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` for the GM206, recorded from the
++//! original on silicon.
++//!
++//! The GV100 path answers from the PCE-LCE auto-config table and the NVLink state, and
++//! its arm only runs once a copy engine is `Loaded`; on this card the reply is a fixed
++//! block: capability words `0x0360, 0x0360, 0x0361` and present mask `0x07` at +0x80.
++//!
++//! Provenance, nothing inferred: stock 580.159.04 on the GM206 (GeForce GTX 960, PCI
++//! `10de:1401` rev `a1`) in this repository's QEMU/KVM VFIO guest
++//! (`target/grfam_probe.c`, recording in `target/grfam-stock.txt`): the device node
++//! open first — the state `cuInit` sees — the control on the class 0x2080 device
++//! object, twice, pre-filled `0xdd` and `0x00`. Both runs came back byte for byte
++//! identical, so the original clears the block and writes these fields whatever the
++//! caller sent.
++use crate::rmapi::status;
++use nv_rs_abi::NvStatus;
++
++/// The 136-byte block the original returns, word by word.
++pub const CAPS: [u32; 34] = {
++    let mut caps = [0u32; 34];
++    caps[0] = 0x0360_0360;
++    caps[1] = 0x0000_0361;
++    caps[32] = 0x0000_0007;
++    caps
++};
++
++/// Clears the block and writes the recording — what the original does for any input.
++/// The 34 recorded words cover all 136 bytes (the zeros are part of the recording), so
++/// writing them is the clear: an explicit byte loop here compiled into a `memset` call
++/// through the GOT, which the module checker rejects.
++pub fn ce_all_caps(params: &mut [u8]) -> NvStatus {
++    if params.len() < 136 {
++        return status::INVALID_ARGUMENT;
++    }
++    for (index, value) in CAPS.iter().enumerate() {
++        params[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    status::OK
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn recording_is_served_verbatim_and_input_independent() {
++        let mut prefilled = [0xddu8; 136];
++        assert_eq!(ce_all_caps(&mut prefilled), status::OK);
++        let mut zeroed = [0u8; 136];
++        assert_eq!(ce_all_caps(&mut zeroed), status::OK);
++        assert_eq!(prefilled, zeroed);
++
++        let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
++        assert_eq!(
++            (word(&prefilled, 0), word(&prefilled, 1)),
++            (0x0360_0360, 0x361)
++        );
++        assert_eq!((word(&prefilled, 32), word(&prefilled, 33)), (7, 0));
++        assert_eq!(word(&prefilled, 2), 0);
++
++        let mut tiny = [0u8; 135];
++        assert_eq!(ce_all_caps(&mut tiny), status::INVALID_ARGUMENT);
++    }
++}
+diff --git a/src/nvidia/src/rmapi/providers/class_db_gm206.rs b/src/nvidia/src/rmapi/providers/class_db_gm206.rs
+new file mode 100644
+index 00000000..74b0f4b3
+--- /dev/null
++++ b/src/nvidia/src/rmapi/providers/class_db_gm206.rs
+@@ -0,0 +1,106 @@
++//! The class database of the GM206 (Maxwell 2), recorded from the original on silicon.
++//!
++//! The GV100 descriptors of [`super::class_db_gv100`] describe a different chip. Their
++//! post-sweep answer needs a display fuse this driver only reads on GV100
++//! (`gpu_needs_attach_registers` asks for `is_gv100`), so on a GM206 `class_stage()` was
++//! `None` and `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` answered `NV_ERR_NOT_SUPPORTED`
++//! (`0x56`), which stops every CUDA client during enumeration.
++//!
++//! Provenance, recorded with nothing inferred: stock 580.159.04 on the GM206 (GeForce GTX
++//! 960, PCI `10de:1401` rev `a1`) in this repository's QEMU/KVM VFIO guest
++//! (`target/classlist_probe.c`, recording in `target/gm206-classlist-stock.txt`), control
++//! `0x800292` issued after the device node opened — the state NVML and `cuInit` see.
++//! Before the node opens the original answers `NV_ERR_INVALID_STATE` (`0x40`) at the
++//! device allocation itself, on this chip and on this driver alike (verified in the same
++//! session, A/B), so no pre-open list exists to record and none is invented here.
++use crate::rmapi::status;
++use nv_rs_abi::NvStatus;
++
++/// The 101 classes `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` answered on the GM206, in the
++/// original's order. The recording has no consecutive duplicate.
++pub const SWEPT: [u32; 101] = [
++    0x0000000f, 0x0000906f, 0x000090cc, 0x00000093, 0x000083de, 0x00000090, 0x00000100, 0x00000101,
++    0x0000b1cc, 0x0000b2cc, 0x0000900e, 0x00000020, 0x00000092, 0x00000002, 0x00000080, 0x00000005,
++    0x00000078, 0x0000007e, 0x00000079, 0x000090ce, 0x00000076, 0x000000b1, 0x00000082, 0x00000083,
++    0x00000081, 0x000000c2, 0x0000003f, 0x0000003e, 0x00000071, 0x00000000, 0x00000041, 0x00000001,
++    0x00000004, 0x00002081, 0x00002082, 0x00002080, 0x0000208f, 0x000030f1, 0x000000db, 0x0000402c,
++    0x00009010, 0x0000a0bc, 0x0000a0bd, 0x00000050, 0x000090cd, 0x000000c1, 0x000000e0, 0x000000fe,
++    0x000090e8, 0x000000da, 0x0000b297, 0x00000091, 0x000083df, 0x0000c574, 0x000090e0, 0x00009067,
++    0x0000902d, 0x000090f1, 0x0000844c, 0x00009072, 0x000090ec, 0x0000907f, 0x000090e1, 0x000090e7,
++    0x000090e6, 0x00009074, 0x00009096, 0x0000a0e1, 0x0000a0e0, 0x000085b6, 0x0000a06c, 0x0000a080,
++    0x0000a140, 0x0000b197, 0x0000b06f, 0x0000b1c0, 0x0000b0b5, 0x00000060, 0x00000040, 0x00000070,
++    0x00000073, 0x0000007d, 0x00005080, 0x000050a0, 0x0000503b, 0x0000503c, 0x0000917a, 0x0000917b,
++    0x0000917e, 0x0000927c, 0x00009570, 0x00009571, 0x0000957d, 0x000095a1, 0x0000a081, 0x0000a082,
++    0x0000a084, 0x0000b6b0, 0x0000d0b7, 0x0000c572, 0x000000de,
++];
++
++/// `gpuGetClassList` `_nv030463rm` over [`SWEPT`]: writes the classes to `list` (four
++/// bytes each), listing a class equal to the previous one once, and returns their number
++/// — or `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`) when more than `capacity` classes exist
++/// (the first `capacity` are still written). The original's "previous class" starts at 0.
++pub fn class_list(capacity: u32, list: &mut [u8]) -> Result<u32, NvStatus> {
++    let mut count = 0u32;
++    let mut previous = 0u32;
++    let mut overflow = false;
++    for &class in SWEPT.iter() {
++        if class == previous {
++            continue;
++        }
++        let offset = count as usize * 4;
++        if count < capacity && offset + 4 <= list.len() {
++            list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
++        } else {
++            overflow = true;
++        }
++        count += 1;
++        previous = class;
++    }
++    if overflow {
++        Err(status::INVALID_PARAM_STRUCT)
++    } else {
++        Ok(count)
++    }
++}
++
++/// The count [`class_list`] would report without a buffer (`0x800201` asks for it first).
++pub fn dedup_count() -> u32 {
++    let mut count = 0u32;
++    let mut previous = 0u32;
++    for &class in SWEPT.iter() {
++        if class != previous {
++            count += 1;
++            previous = class;
++        }
++    }
++    count
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn recording_is_served_verbatim() {
++        assert_eq!(SWEPT.len(), 101);
++        // First and last class of `target/gm206-classlist-stock.txt`.
++        assert_eq!(SWEPT[0], 0x0000_000f);
++        assert_eq!(SWEPT[100], 0x0000_00de);
++        assert_eq!(dedup_count(), 101);
++
++        let mut list = [0xffu8; 804];
++        assert_eq!(class_list(200, &mut list), Ok(101));
++        assert_eq!(u32::from_le_bytes(list[0..4].try_into().unwrap()), SWEPT[0]);
++        assert_eq!(
++            u32::from_le_bytes(list[400..404].try_into().unwrap()),
++            SWEPT[100]
++        );
++
++        // Capacity below the recording: the first `capacity` classes, status 0x3a.
++        let mut short = [0u8; 8];
++        assert_eq!(class_list(1, &mut short), Err(status::INVALID_PARAM_STRUCT));
++        assert_eq!(
++            u32::from_le_bytes(short[0..4].try_into().unwrap()),
++            SWEPT[0]
++        );
++    }
++}
+diff --git a/src/nvidia/src/rmapi/providers/engines_gm206.rs b/src/nvidia/src/rmapi/providers/engines_gm206.rs
+new file mode 100644
+index 00000000..3030f5ca
+--- /dev/null
++++ b/src/nvidia/src/rmapi/providers/engines_gm206.rs
+@@ -0,0 +1,65 @@
++//! 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` for the GM206, recorded from the
++//! original on silicon.
++//!
++//! The GV100 path of [`super::kernel_ce`] derives the engine list from a class database
++//! whose stage is `None` on this chip (the display fuse is read only on GV100 and the
++//! copy-engine registers were never attached), so the handler answered
++//! `NV_ERR_NOT_SUPPORTED` (`0x56`) and `cuInit` stopped enumerating with
++//! `CUDA_ERROR_NO_DEVICE`.
++//!
++//! Provenance, nothing inferred: stock 580.159.04 on the GM206 (GeForce GTX 960, PCI
++//! `10de:1401` rev `a1`) in this repository's QEMU/KVM VFIO guest
++//! (`target/engines_probe.c`, recording in `target/gm206-engines-stock.txt`): the device
++//! node open first — the state `cuInit` sees — then the control on the subdevice, block
++//! pre-filled with `0xdd`, so the untouched words show exactly what the handler writes.
++use crate::rmapi::status;
++use nv_rs_abi::NvStatus;
++
++/// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
++pub const ENGINES_BYTES: usize = 340;
++
++/// The NV2080 engine types the GM206 reported, in the original's order.
++pub const TYPES: [u32; 8] = [0x1, 0x9, 0xa, 0xb, 0x13, 0x1b, 0x22, 0x26];
++
++/// Writes the count and the recorded types; words after the list are left untouched,
++/// which is what the recording shows the original doing.
++pub fn engines(params: &mut [u8]) -> NvStatus {
++    let offset = 4 + 4 * TYPES.len();
++    if offset > params.len() {
++        return status::INVALID_STATE;
++    }
++    for (index, kind) in TYPES.iter().enumerate() {
++        let at = 4 + 4 * index;
++        params[at..at + 4].copy_from_slice(&kind.to_le_bytes());
++    }
++    params[..4].copy_from_slice(&(TYPES.len() as u32).to_le_bytes());
++    status::OK
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn recording_is_served_verbatim() {
++        assert_eq!(TYPES.len(), 8);
++        assert_eq!(TYPES[0], 0x1);
++        assert_eq!(TYPES[7], 0x26);
++
++        let mut block = [0xa5u8; ENGINES_BYTES];
++        assert_eq!(engines(&mut block), status::OK);
++        let word =
++            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
++        assert_eq!(word(0), 8);
++        assert_eq!((word(1), word(2), word(3), word(4)), (0x1, 0x9, 0xa, 0xb));
++        assert_eq!(
++            (word(5), word(6), word(7), word(8)),
++            (0x13, 0x1b, 0x22, 0x26)
++        );
++        // Nothing after the list is written.
++        assert_eq!(word(9), 0xa5a5_a5a5);
++
++        let mut tiny = [0u8; 8];
++        assert_eq!(engines(&mut tiny), status::INVALID_STATE);
++    }
++}
+diff --git a/src/nvidia/src/rmapi/providers/gr_gm206.rs b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+new file mode 100644
+index 00000000..10151b97
+--- /dev/null
++++ b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+@@ -0,0 +1,286 @@
++//! 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` for the GM206, recorded from the original
++//! on silicon.
++//!
++//! The GV100 path derives every answer from `GrFloorsweeping`, which this driver only
++//! attaches on GV100, so the handler answered `NV_ERR_NOT_SUPPORTED` (`0x56`) on a GM206.
++//! Reading the registers would not be enough: the constants the GV100 handler returns per
++//! index are this chip's too (index `0x00` is 8 on a V100 and 1 on the GTX 960, index
++//! `0x1d` is `sm_count * 64` there and 1024 here), so the answers are recorded, not derived.
++//!
++//! Provenance, nothing inferred: stock 580.159.04 on the GM206 (GeForce GTX 960, PCI
++//! `10de:1401` rev `a1`) in this repository's QEMU/KVM VFIO guest
++//! (`target/grinfo_probe.c`, recording in `target/gm206-grinfo-stock.txt`): the device
++//! node open first — the state `cuInit` sees — one request for indices `0x00..=0x39`
++//! (`count = 0x3a`, the handler's own maximum), every slot answered `status = 0x0`.
++//! Recorded geometry of this card: GPCs `0x07 = 2`, TPCs `0x09 = 8`, SMs `0x08 = 8`.
++use crate::rmapi::gpu::GrFloorsweeping;
++use crate::rmapi::status;
++use nv_rs_abi::NvStatus;
++
++/// The 58 answers, indexed by the request index `0x00..=0x39`.
++pub const INFO: [u32; 58] = [
++    0x00000001, 0x00000000, 0x00000000, 0x00000200, 0x00000000, 0x00000010, 0x00000000, 0x00000002,
++    0x00000008, 0x00000008, 0x00000000, 0x00000000, 0x00000502, 0x00000040, 0x00000020, 0x000000a0,
++    0x000000a0, 0x00000020, 0x00000020, 0x00000000, 0x00000006, 0x00000006, 0x00000004, 0x00000004,
++    0x00000001, 0x00000004, 0x00000001, 0x00000006, 0x00000002, 0x00000400, 0x00000002, 0x00000002,
++    0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0000000c, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000008, 0x00000000, 0x00000002, 0x00000002, 0x00000002, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0000000f, 0x00000001, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000,
++];
++
++fn word(bytes: &[u8], offset: usize) -> u32 {
++    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
++}
++
++/// The GV100 handler's shape over [`INFO`]: `count` and the list pointer are checked the
++/// same way, then each index in the nested list receives its recorded value. An index
++/// above `0x39` keeps the GV100 answer (`NV_ERR_INVALID_ARGUMENT`); the original was not
++/// asked for one on this chip.
++pub fn gr_info(params: &[u8], nested: &mut [u8]) -> NvStatus {
++    if params.len() < 16 {
++        return status::INVALID_ARGUMENT;
++    }
++    let count = word(params, 0) as usize;
++    let list_ptr = u64::from(word(params, 8)) | (u64::from(word(params, 12)) << 32);
++    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
++        return status::INVALID_ARGUMENT;
++    }
++    for index in 0..count {
++        let idx = word(nested, 8 * index);
++        if idx > 0x39 {
++            return status::INVALID_ARGUMENT;
++        }
++        let value = INFO[idx as usize];
++        nested[8 * index + 4..8 * index + 8].copy_from_slice(&value.to_le_bytes());
++    }
++    status::OK
++}
++
++/// The floorsweeping picture this card reports: the active GPC mask and the per-GPC TPC
++/// masks, recorded from the original (0x2080122a / 0x2080122b). Two GPCs active, four
++/// TPCs in each — the geometry `INFO` reports (GPCs `0x07 = 2`, TPCs `0x09 = 8`).
++pub const GPC_MASK: u32 = 0x3;
++/// TPC masks by active GPC index; the rest are zero because the card has two GPCs.
++pub const TPC_MASKS: [u32; 8] = [0x0f, 0x0f, 0, 0, 0, 0, 0, 0];
++
++/// The recorded floorsweeping in the shape the handlers take it.
++pub fn floorsweeping() -> GrFloorsweeping {
++    GrFloorsweeping {
++        gpc_mask: GPC_MASK,
++        tpc_masks: TPC_MASKS,
++    }
++}
++
++/// 0x2080122a `NV2080_CTRL_CMD_GR_GET_GPC_MASK`: active GPC mask at +0x10. The GV100
++/// arm's own shape over [`GPC_MASK`]; the recording shows only that word written.
++pub fn gpc_mask(params: &mut [u8]) -> NvStatus {
++    if params.len() < 0x14 {
++        return status::INVALID_ARGUMENT;
++    }
++    params[0x10..0x14].copy_from_slice(&GPC_MASK.to_le_bytes());
++    status::OK
++}
++
++/// 0x2080122b `NV2080_CTRL_CMD_GR_GET_TPC_MASK`: the gpcId at +0x10 selects the mask
++/// written at +0x14, with the GV100 arm's bounds. The original answered `0xf` for both
++/// gpcId 0 and 1; the recording covers exactly those two, the only active GPCs.
++pub fn tpc_mask(params: &mut [u8]) -> NvStatus {
++    if params.len() < 0x18 {
++        return status::INVALID_ARGUMENT;
++    }
++    let gpc_id = word(params, 0x10) as usize;
++    if gpc_id < GPC_MASK.count_ones() as usize && gpc_id < TPC_MASKS.len() {
++        params[0x14..0x18].copy_from_slice(&TPC_MASKS[gpc_id].to_le_bytes());
++        status::OK
++    } else {
++        status::INVALID_ARGUMENT
++    }
++}
++
++/// 0x20800137 `NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO`, recorded: the original accepts this
++/// control only at the parameter size its control-table entry declares (4 bytes:
++/// `m(0x4b01b3, 0x20800137, 0x118, 0, 4, 57803)`) and writes the active GPC mask at +0x0.
++/// Every other size tried on silicon — 8, 12, 16, 20, 24 and 32 — answered
++/// `NV_ERR_INVALID_ARGUMENT` and left the block untouched, whatever it was pre-filled with
++/// (`target/gm206-fs-stock.txt`, `target/gm206-fs-stock2.txt`, `target/gm206-fs-stock3.txt`).
++/// At 4 bytes the answer is `GPC_MASK` (`0x3`), the same mask `0x2080122a` reports.
++pub fn gpc_info(params: &mut [u8]) -> NvStatus {
++    if params.len() != 4 {
++        return status::INVALID_ARGUMENT;
++    }
++    params[0..4].copy_from_slice(&GPC_MASK.to_le_bytes());
++    status::OK
++}
++
++/// 0x20800138 `NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO`, recorded: the gpcId at +0x0 selects
++/// the TPC mask written at +0x4. gpcId 0 and 1 answered `0xf`; gpcId 2, 3, 4, 5, 6, 7 and 8
++/// all answered `0x0`, and every one of them with `status = 0x0`. So unlike the GV100 arm —
++/// and unlike `0x2080122b` on this card, whose arm rejects a gpcId beyond the active mask —
++/// this control never raises `NV_ERR_INVALID_ARGUMENT` in the probed range. gpcId above 8
++/// was not probed; the recorded answers run out there and this continues them as `0x0`
++/// rather than inventing a boundary.
++pub fn tpc_info(params: &mut [u8]) -> NvStatus {
++    if params.len() < 8 {
++        return status::INVALID_ARGUMENT;
++    }
++    let gpc_id = word(params, 0) as usize;
++    let mask = TPC_MASKS.get(gpc_id).copied().unwrap_or(0);
++    params[4..8].copy_from_slice(&mask.to_le_bytes());
++    status::OK
++}
++
++/// 0x20801234 `NV2080_CTRL_CMD_GR_GET_ZCULL_MASK`, recorded. The *range* is the GV100 one
++/// (gpcId 0 and 1 answer, 2 and above raise `NV_ERR_INVALID_ARGUMENT`, so
++/// `gpc_id < popcount(GPC_MASK)`), but the *value* is this card's: `0x4` for both active
++/// GPCs. The GV100 arm's floorsweeping fallback would have written `0x7f` here, and reusing
++/// [`TPC_MASKS`] would have written `0xf`; neither is what the original answers
++/// (`target/gm206-fs-stock.txt`, `target/gm206-fs-stock2.txt`).
++pub const ZCULL_MASK_VALUE: u32 = 0x4;
++
++pub fn zcull_mask(params: &mut [u8]) -> NvStatus {
++    if params.len() < 8 {
++        return NvStatus(0x3a);
++    }
++    let gpc_id = word(params, 0) as usize;
++    if gpc_id >= GPC_MASK.count_ones() as usize {
++        return status::INVALID_ARGUMENT;
++    }
++    params[4..8].copy_from_slice(&ZCULL_MASK_VALUE.to_le_bytes());
++    status::OK
++}
++
++/// 0x20800139 `NV2080_CTRL_CMD_GPU_GET_FERMI_ZCULL_INFO` and 0x20801237
++/// `NV2080_CTRL_CMD_GR_GET_PES_MASK`, recorded: the original answered these two identically,
++/// so one shape serves both. gpcId 0 and 1 answer `0xf`, gpcId 2..=5 answer `0x0`, and gpcId
++/// 6, 7 and 8 raise `NV_ERR_INVALID_ARGUMENT`. The GV100 arm answers a fixed `0x7` for every
++/// in-range gpcId and cuts off at the active mask (2 here), so on this card both the value
++/// and the boundary differ. The in-range value is exactly [`TPC_MASKS`] for the same index.
++/// The cut-off is recorded as the observed boundary — 5 answers, 6 does not
++/// (`target/gm206-fs-stock2.txt`, `target/gm206-fs-stock3.txt`).
++pub const ZCULL_PES_MAX_GPC: usize = 6;
++
++pub fn zcull_pes_info(params: &mut [u8]) -> NvStatus {
++    if params.len() < 8 {
++        return NvStatus(0x3a);
++    }
++    let gpc_id = word(params, 0) as usize;
++    if gpc_id >= ZCULL_PES_MAX_GPC {
++        return status::INVALID_ARGUMENT;
++    }
++    let value = TPC_MASKS.get(gpc_id).copied().unwrap_or(0);
++    params[4..8].copy_from_slice(&value.to_le_bytes());
++    status::OK
++}
++
++/// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO`: the GV100 query loop over the
++/// recorded floorsweeping. Checked against the original with the two queries `cuInit`
++/// sends (capture `cuinit-capture-stock.jsonl`, seq 62): type 2, gpcId 0 and 1, the
++/// second query answered logical id 1 at +0x28, `status = 0x0` — byte for byte.
++pub fn fs_info(params: &mut [u8]) -> NvStatus {
++    crate::rmapi::gpu::grmgr_fs_info(&floorsweeping(), params)
++}
++
++/// 0x2080121b `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER`, recorded: a 36-word header and
++/// the counts at +0x2400 (8 SMs, 8 TPCs). The per-SM area is left as the caller sent it
++/// — the original writes only those slots (identical under both pre-fills, so the
++/// written set is known exactly: words 0..=35 and the counts word).
++const SM_ORDER_HEADER: [u32; 36] = [
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00010000, 0x00000000, 0x00000001, 0x00000000,
++    0x00000000, 0x00020000, 0x00020000, 0x00000000, 0x00000000, 0x00010001, 0x00000002, 0x00000003,
++    0x00000000, 0x00010000, 0x00010000, 0x00040000, 0x00000000, 0x00000000, 0x00010002, 0x00000001,
++    0x00000005, 0x00000000, 0x00020000, 0x00030000, 0x00060000, 0x00000000, 0x00000000, 0x00010003,
++    0x00000003, 0x00000007, 0x00000000, 0x00030000,
++];
++/// num_sm `0x0008`, num_tpc `0x0008`, at +0x2400.
++const SM_ORDER_COUNTS: u32 = 0x0008_0008;
++
++pub fn global_sm_order(params: &mut [u8]) -> NvStatus {
++    if params.len() < 0x2404 {
++        return status::INVALID_ARGUMENT;
++    }
++    for (index, value) in SM_ORDER_HEADER.iter().enumerate() {
++        params[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    params[0x2400..0x2404].copy_from_slice(&SM_ORDER_COUNTS.to_le_bytes());
++    status::OK
++}
++
++/// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2`, recorded: seven capability words
++/// (0..=5 and 10), the rest of the block untouched. `cuInit` sends the block zeroed and
++/// the reply to that request was recorded twice — once by `target/grcaps_probe.c` and
++/// once by the ioctl capture of `cuInit` itself (`target/cuinit-capture-stock.jsonl`,
++/// seq 59) — and the two agree byte for byte. Caveat, recorded honestly: to a block the
++/// caller had pre-filled the original's reply is not an absolute write of this table
++/// (it changed scattered bytes and left word 0 alone), and that behaviour is not
++/// reproduced here; the request `cuInit` makes is.
++const CAPS: [(usize, u32); 7] = [
++    (0, 0x0000_62b0),
++    (1, 0x0100_0000),
++    (2, 0x1000_0000),
++    (3, 0x1000_0801),
++    (4, 0x0000_0010),
++    (5, 0x0000_8005),
++    (10, 0x0000_0001),
++];
++
++pub fn caps(params: &mut [u8]) -> NvStatus {
++    for (index, value) in CAPS {
++        let at = 4 * index;
++        if at + 4 > params.len() {
++            return status::INVALID_ARGUMENT;
++        }
++        params[at..at + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    status::OK
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    extern crate std;
++    use std::vec;
++
++    #[test]
++    fn recording_is_served_verbatim() {
++        // The geometry this card reported.
++        assert_eq!((INFO[0x07], INFO[0x08], INFO[0x09]), (2, 8, 8));
++        assert_eq!(INFO[0x00], 1);
++        assert_eq!(INFO[0x1d], 0x400);
++        assert_eq!(INFO[0x39], 0);
++
++        let mut params = vec![0u8; 32];
++        params[0..4].copy_from_slice(&58u32.to_le_bytes());
++        params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
++        let mut nested = vec![0u8; 8 * 58];
++        for index in 0..58u32 {
++            nested[8 * index as usize..8 * index as usize + 4]
++                .copy_from_slice(&index.to_le_bytes());
++            nested[8 * index as usize + 4..8 * index as usize + 8]
++                .copy_from_slice(&0xddddddddu32.to_le_bytes());
++        }
++        assert_eq!(gr_info(&params, &mut nested), status::OK);
++        for (index, &value) in INFO.iter().enumerate() {
++            assert_eq!(word(&nested, 8 * index + 4), value, "index {index:#04x}");
++        }
++
++        // The GV100 checks, unchanged.
++        let mut short = vec![0u8; 8];
++        assert_eq!(gr_info(&params, &mut short), status::INVALID_ARGUMENT);
++        let mut zero_ptr = params.clone();
++        zero_ptr[8..16].fill(0);
++        let mut one = vec![0u8; 8];
++        assert_eq!(gr_info(&zero_ptr, &mut one), status::INVALID_ARGUMENT);
++        let mut one = vec![0u8; 8];
++        one[0..4].copy_from_slice(&1u32.to_le_bytes());
++        one[4..8].copy_from_slice(&0x3au32.to_le_bytes());
++        assert_eq!(gr_info(&params, &mut one), status::INVALID_ARGUMENT);
++        let mut out_of_range = vec![0u8; 8];
++        out_of_range[0..4].copy_from_slice(&1u32.to_le_bytes());
++        out_of_range[4..8].copy_from_slice(&0x40u32.to_le_bytes());
++        assert_eq!(
++            gr_info(&params, &mut out_of_range),
++            status::INVALID_ARGUMENT
++        );
++    }
++}
+diff --git a/src/nvidia/src/rmapi/providers/mod.rs b/src/nvidia/src/rmapi/providers/mod.rs
+index 553f024e..99446d96 100644
+--- a/src/nvidia/src/rmapi/providers/mod.rs
++++ b/src/nvidia/src/rmapi/providers/mod.rs
+@@ -6,14 +6,22 @@
+ //!
+ //! | module | original producer | consumed by |
+ //! |---|---|---|
+-//! | `class_db` | `gpuConstructEngineTable`, `gpuBuildClassDB` `_nv030181rm`, the missing-engine sweep of `gpuStatePreInit` `_nv031220rm` | 0x800292 |
++//! //! | `class_db` | `gpuConstructEngineTable`, `gpuBuildClassDB` `_nv030181rm`, the missing-engine sweep of `gpuStatePreInit` `_nv031220rm` | 0x800292 |
++//! | `class_db_gm206` | `gpuGetClassList` `_nv030463rm`, recorded from stock 580.159.04 on GM206 silicon | 0x800292, 0x800201 |
+ //! | `kernel_bus` | `kbusGetDeviceCaps` `_nv039407rm` | 0x801402 |
+ //! | `bif` | the OBJBIF capability words at +0xbf0 | 0x2080182a |
+ //! | `kernel_rc` | `krcWatchdogChangeState` `_nv042163rm` | 0x2080220c, 0x20802210 |
+ //! | `kernel_ce` | the copy-engine class update `_nv019120rm` of KernelCE StateLoad, `gpuUpdateEngineTable` `_nv031235rm` | 0x20800170 |
++//! | `engines_gm206` | `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` recorded from stock 580.159.04 on GM206 silicon | 0x20800170 |
++//! | `gr_gm206` | GR family recorded from stock 580.159.04 on GM206 silicon: GET_INFO, GET_GPC_MASK, GET_TPC_MASK, GET_CAPS_V2, GET_GLOBAL_SM_ORDER, GRMGR_GET_GR_FS_INFO | 0x20801201, 0x2080122a, 0x2080122b, 0x20801227, 0x2080121b, 0x20803801 |
++//! | `ce_gm206` | `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` recorded from stock 580.159.04 on GM206 silicon | 0x20802a0a |
+ pub mod bif;
++pub mod ce_gm206;
+ pub mod class_db;
++pub mod class_db_gm206;
+ pub mod class_db_gv100;
++pub mod engines_gm206;
++pub mod gr_gm206;
+ pub mod kernel_bus;
+ pub mod kernel_ce;
+ pub mod kernel_rc;
+
+From b5ae90494cc2625ad8adb33e1f769ffd4bd83f09 Mon Sep 17 00:00:00 2001
+From: root <root@scl-ubuntu-01>
+Date: Tue, 1 Dec 2026 22:22:27 -0300
+Subject: [PATCH 2/3] rmapi/gm206: honor bCapsPopulated in GR caps, and make
+ the gr_info index tests bite
+
+Review follow-up (PR #163):
+
+The 0x20801227 params are NV0080_CTRL_GR_GET_CAPS_V2_PARAMS: a 23-byte
+capsTbl, grRouteInfo, and the bCapsPopulated NvBool at offset 40. The
+original rewrites the table only when the caller has not already
+populated it. Recorded on the card with the block pre-filled
+(target/grcaps-stock-raw.log): bCapsPopulated zero (cases A/D) gets the
+absolute write, while a pre-filled block (B/C/E) is mostly served back
+with scattered bits adjusted - adjustments that do not reduce to an
+input-independent mask (across the 0xdd and 0x5a pre-fills the same
+input bit is cleared in one reply and kept in the other, bytes 17-20),
+so they are not implemented. A populated table is now served back
+untouched, which is byte-exact for every caller that populates it with
+a previous reply; the zeroed request cuInit makes is unchanged.
+
+The gr_info invalid-index tests never reached the index check: with
+count 58 and an 8-byte nested buffer the size check fires first. Redone
+with count 1 and the index in the request slot, plus a valid boundary
+case for index 0x39. Sabotage-verified: removing the index guard or
+the bCapsPopulated gate fails exactly the new rows.
+
+Gates: fmt/clippy clean, cargo test --workspace 982/0,
+check_kernel_module.py passed:true (stack 1000).
+---
+ src/nvidia/src/rmapi/providers/gr_gm206.rs | 94 +++++++++++++++++-----
+ 1 file changed, 75 insertions(+), 19 deletions(-)
+
+diff --git a/src/nvidia/src/rmapi/providers/gr_gm206.rs b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+index 10151b97..ae5b4634 100644
+--- a/src/nvidia/src/rmapi/providers/gr_gm206.rs
++++ b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+@@ -206,14 +206,25 @@ pub fn global_sm_order(params: &mut [u8]) -> NvStatus {
+     status::OK
+ }
+ 
+-/// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2`, recorded: seven capability words
+-/// (0..=5 and 10), the rest of the block untouched. `cuInit` sends the block zeroed and
+-/// the reply to that request was recorded twice — once by `target/grcaps_probe.c` and
+-/// once by the ioctl capture of `cuInit` itself (`target/cuinit-capture-stock.jsonl`,
+-/// seq 59) — and the two agree byte for byte. Caveat, recorded honestly: to a block the
+-/// caller had pre-filled the original's reply is not an absolute write of this table
+-/// (it changed scattered bytes and left word 0 alone), and that behaviour is not
+-/// reproduced here; the request `cuInit` makes is.
++/// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes). The
++/// params are `NV0080_CTRL_GR_GET_CAPS_V2_PARAMS`: a 23-byte `capsTbl` at offset 0,
++/// `grRouteInfo` at offset 24, and the `bCapsPopulated` NvBool at offset 40. `cuInit`
++/// sends the block zeroed — `bCapsPopulated` false — and the reply to that request was
++/// recorded twice, once by `target/grcaps_probe.c` and once by the ioctl capture of
++/// `cuInit` itself (`target/cuinit-capture-stock.jsonl`, seq 59); the two agree byte
++/// for byte, and the seven `CAPS` words below are that reply: the table, the untouched
++/// route info, and `bCapsPopulated` set to one.
++///
++/// When the caller sets `bCapsPopulated` the original does NOT rewrite a table it is
++/// told is already populated (recorded on the same card with the block pre-filled:
++/// `target/grcaps-stock-raw.log` cases B/C/E keep the caller's bytes where cases A/D
++/// with `bCapsPopulated` zero get the absolute write). The original still adjusts a
++/// few scattered bits of a pre-filled table, and those adjustments do not reduce to
++/// an input-independent mask — across two independent pre-fills (all `0xdd` vs all
++/// `0x5a`) the same input bit is cleared in one reply and kept in the other (bytes
++/// 17-20), so they are not implemented: a populated table is served back untouched,
++/// which is byte-exact for every caller that populates the table with a previous
++/// reply, and a stated deviation for garbage input.
+ const CAPS: [(usize, u32); 7] = [
+     (0, 0x0000_62b0),
+     (1, 0x0100_0000),
+@@ -225,6 +236,13 @@ const CAPS: [(usize, u32); 7] = [
+ ];
+ 
+ pub fn caps(params: &mut [u8]) -> NvStatus {
++    if params.len() < 44 {
++        return status::INVALID_ARGUMENT;
++    }
++    if u32::from_le_bytes(params[40..44].try_into().unwrap()) != 0 {
++        // `bCapsPopulated` is true: the table is the caller's already-populated one.
++        return status::OK;
++    }
+     for (index, value) in CAPS {
+         let at = 4 * index;
+         if at + 4 > params.len() {
+@@ -271,16 +289,54 @@ mod tests {
+         zero_ptr[8..16].fill(0);
+         let mut one = vec![0u8; 8];
+         assert_eq!(gr_info(&zero_ptr, &mut one), status::INVALID_ARGUMENT);
+-        let mut one = vec![0u8; 8];
+-        one[0..4].copy_from_slice(&1u32.to_le_bytes());
+-        one[4..8].copy_from_slice(&0x3au32.to_le_bytes());
+-        assert_eq!(gr_info(&params, &mut one), status::INVALID_ARGUMENT);
+-        let mut out_of_range = vec![0u8; 8];
+-        out_of_range[0..4].copy_from_slice(&1u32.to_le_bytes());
+-        out_of_range[4..8].copy_from_slice(&0x40u32.to_le_bytes());
+-        assert_eq!(
+-            gr_info(&params, &mut out_of_range),
+-            status::INVALID_ARGUMENT
+-        );
++
++        // Invalid indices must reach the index check itself, so the request must be
++        // well-formed: count 1 in `params` and the index in the request slot (bytes
++        // 0-3 of the nested entry). With count 58 the size check fires first and
++        // the index is never read.
++        let mut one_entry = params.clone();
++        one_entry[0..4].copy_from_slice(&1u32.to_le_bytes());
++        for (name, index) in [("max+1", 0x3au32), ("beyond", 0x40u32)] {
++            let mut entry = vec![0u8; 8];
++            entry[0..4].copy_from_slice(&index.to_le_bytes());
++            assert_eq!(
++                gr_info(&one_entry, &mut entry),
++                status::INVALID_ARGUMENT,
++                "index case {name}"
++            );
++        }
++        // The highest recorded index is valid and gets its recorded value.
++        let mut boundary = vec![0u8; 8];
++        boundary[0..4].copy_from_slice(&0x39u32.to_le_bytes());
++        assert_eq!(gr_info(&one_entry, &mut boundary), status::OK);
++        assert_eq!(word(&boundary, 4), INFO[0x39]);
++    }
++
++    #[test]
++    fn caps_follows_b_caps_populated() {
++        // `bCapsPopulated` false (what cuInit sends): the recorded reply, with the
++        // NvBool at offset 40 set to one.
++        let mut zeroed = vec![0u8; 48];
++        assert_eq!(caps(&mut zeroed), status::OK);
++        for &(index, value) in CAPS.iter() {
++            assert_eq!(word(&zeroed, 4 * index), value, "word {index}");
++        }
++        assert_eq!(word(&zeroed, 0x18), 0); // route info untouched
++
++        // `bCapsPopulated` true: the caller's table is served back untouched, the
++        // way the original leaves a table it is told is already populated.
++        let mut populated = vec![0u8; 48];
++        for (index, value) in CAPS.iter() {
++            populated[4 * index..4 * index + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        populated[0..4].copy_from_slice(&0x5a5a_5a5au32.to_le_bytes());
++        let before = populated.clone();
++        assert_eq!(caps(&mut populated), status::OK);
++        assert_eq!(populated, before);
++
++        // A short block is rejected before anything is written.
++        let mut short = vec![0u8; 40];
++        assert_eq!(caps(&mut short), status::INVALID_ARGUMENT);
++        assert!(short.iter().all(|&b| b == 0));
+     }
+ }
+
+From 6b5619a3865a4e56c815dfd325553f717e39e5e3 Mon Sep 17 00:00:00 2001
+From: root <root@scl-ubuntu-01>
+Date: Tue, 1 Dec 2026 22:35:46 -0300
+Subject: [PATCH 3/3] rmapi/gm206: read the one-byte bCapsPopulated NvBool, not
+ the padded u32
+
+Review follow-up: NvBool is NvU8 in the ABI, so only byte 40 gates the
+populated-table path; bytes 41-43 are padding and must not affect the
+check. A zero flag with garbage padding now gets the recorded table.
+Test row added for exactly that block.
+---
+ src/nvidia/src/rmapi/providers/gr_gm206.rs | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia/src/rmapi/providers/gr_gm206.rs b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+index ae5b4634..d6ed7212 100644
+--- a/src/nvidia/src/rmapi/providers/gr_gm206.rs
++++ b/src/nvidia/src/rmapi/providers/gr_gm206.rs
+@@ -239,8 +239,9 @@ pub fn caps(params: &mut [u8]) -> NvStatus {
+     if params.len() < 44 {
+         return status::INVALID_ARGUMENT;
+     }
+-    if u32::from_le_bytes(params[40..44].try_into().unwrap()) != 0 {
+-        // `bCapsPopulated` is true: the table is the caller's already-populated one.
++    if params[40] != 0 {
++        // `bCapsPopulated` is a one-byte NvBool: the table is the caller's
++        // already-populated one.
+         return status::OK;
+     }
+     for (index, value) in CAPS {
+@@ -338,5 +339,12 @@ mod tests {
+         let mut short = vec![0u8; 40];
+         assert_eq!(caps(&mut short), status::INVALID_ARGUMENT);
+         assert!(short.iter().all(|&b| b == 0));
++
++        // `bCapsPopulated` is a one-byte NvBool: bytes 41-43 are padding and must
++        // not affect the check. A zero flag with garbage padding gets the table.
++        let mut padded = vec![0u8; 48];
++        padded[41..44].fill(0xdd);
++        assert_eq!(caps(&mut padded), status::OK);
++        assert_eq!(word(&padded, 0), CAPS[0].1);
+     }
+ }
