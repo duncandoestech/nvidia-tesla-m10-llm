@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:19:17 -0600
+Subject: [PATCH 11/16] cuda: 4-GPU AllReduce scatters in 1 KiB runs, pool
+ switch M10_POOL_LEG, median profiler. Q4 on 4 dies: pp2048 150.5 -> 171.1
+ (scatter off 161.2), 19K read 120.8 -> 149.4, same text
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 23 ++++++++++++++++++-----
+ ggml/src/ggml-cuda/ggml-cuda.cu | 11 +++++++++--
+ ggml/src/ggml-cuda/mmvq.cu      | 17 +++++++++++++++--
+ 3 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 5c9eeba..bf44565 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -1,3 +1,5 @@
++#include <map>
++#include <string>
+ #include "common-context.cuh"
+ #include "common-math.cuh"
+ #include "allreduce.cuh"
+@@ -217,12 +219,17 @@ static constexpr size_t GGML_CUDA_AR4_CHUNK = 1024 * 1024;
+ // 4 GPUs. Every GPU owns an inbox (peer VRAM with M10_P2P=1, else pinned host memory) with one area per sender.
+ // A GPU only writes to the inboxes of the others and only reads its own.
+ //   small: each GPU sends its whole vector to the 3 others, everyone adds all 4.
+-//   large (scatter): vector i belongs to GPU i % 4. Stage 0 sends every part to its owner, stage 1 sends the sums back:
++//   large (scatter): every 1 KiB belongs to one GPU. Stage 0 sends every part to its owner, stage 1 sends the sums back:
+ //          1.5x instead of 3x the tensor size leaves each GPU.
+ // The order (0+2)+(1+3) is the one of the generic butterfly, so the result is bit-identical to it.
+ // ---------------------------------------------------------------------------
+ static constexpr int GGML_CUDA_AR4_BLOCKS = 8;
+ 
++// owner of the 16-byte vector i. Runs of 1 KiB, so that a warp writes 512 contiguous bytes: PCIe is slow with scattered 16-byte writes
++static __device__ __forceinline__ int ggml_cuda_ar4_owner(const int i) {
++    return (i/64) % 4;
++}
++
+ static __device__ __forceinline__ void ggml_cuda_ar4_signal(int * const * flags, int stage, int rank, int token) {
+     __threadfence_system();
+     __syncthreads();
+@@ -284,7 +291,7 @@ static __global__ void ggml_cuda_ar4_kernel(T * data, const int count, const ggm
+         __align__(16) T v[NE];
+         ggml_cuda_memcpy_1<16>(v, data + i*NE);
+         for (int q = 0; q < 4; ++q) {
+-            if (q != rank && (!args.scatter || i % 4 == q)) {
++            if (q != rank && (!args.scatter || ggml_cuda_ar4_owner(i) == q)) {
+                 ggml_cuda_memcpy_1<16>(out[q] + i*NE, v);
+             }
+         }
+@@ -293,7 +300,7 @@ static __global__ void ggml_cuda_ar4_kernel(T * data, const int count, const ggm
+     ggml_cuda_ar4_wait(args.flags[rank], 0, rank, args.token, args.timed_out);
+ 
+     for (int i = gtid; i < nvec; i += gnt) {
+-        if (args.scatter && i % 4 != rank) {
++        if (args.scatter && ggml_cuda_ar4_owner(i) != rank) {
+             continue;
+         }
+         __align__(16) T v[4][NE];
+@@ -323,9 +330,9 @@ static __global__ void ggml_cuda_ar4_kernel(T * data, const int count, const ggm
+     ggml_cuda_ar4_wait(args.flags[rank], 1, rank, args.token, args.timed_out);
+ 
+     for (int i = gtid; i < nvec; i += gnt) {
+-        if (i % 4 != rank) {
++        if (ggml_cuda_ar4_owner(i) != rank) {
+             __align__(16) T v[NE];
+-            ggml_cuda_memcpy_1<16>(v, in[i % 4] + i*NE);
++            ggml_cuda_memcpy_1<16>(v, in[ggml_cuda_ar4_owner(i)] + i*NE);
+             ggml_cuda_memcpy_1<16>(data + i*NE, v);
+         }
+     }
+@@ -662,6 +669,12 @@ static bool ggml_cuda_ar4_allreduce(ggml_cuda_ar_pipeline * p, ggml_backend_t *
+     if (nbytes % 16 != 0) {
+         return false;
+     }
++    static const bool stat = getenv("M10_PROF") != nullptr;
++    if (stat) {
++        struct ar_stat { std::map<std::string, long> n; ~ar_stat() { for (auto & e : n) { fprintf(stderr, "M10_AR4 %s n=%ld\n", e.first.c_str(), e.second); } } };
++        static ar_stat st;
++        st.n[std::string(ggml_type_name(type)) + " " + std::to_string(nbytes) + " bytes"]++;
++    }
+     for (size_t offset = 0; offset < nbytes; offset += GGML_CUDA_AR4_CHUNK) {
+         const size_t chunk = std::min(GGML_CUDA_AR4_CHUNK, nbytes - offset);
+         const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5c5ad00..2adeafa 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -809,7 +809,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                 access.location.id = physical_device;
+                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
++                const CUresult err_access = cuMemSetAccess(start_ptr, reserve_size, &access, 1);
++                if (err_access != CUDA_SUCCESS) {
++                    size_t mfree = 0, mtotal = 0;
++                    (void) cudaMemGetInfo(&mfree, &mtotal);
++                    GGML_LOG_ERROR("%s: pool of device %d: size %zu + %zu bytes, granularity %zu, free %zu MiB\n",
++                        __func__, device, pool_size, reserve_size, granularity, mfree/1024/1024);
++                }
++                CU_CHECK(err_access);
+             }
+ 
+             // add to the pool
+@@ -884,7 +891,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
+         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
+     }
+ #if defined(GGML_USE_VMM)
+-    if (ggml_cuda_info().devices[device].vmm) {
++    if ((getenv("M10_POOL_LEG") == nullptr || atoi(getenv("M10_POOL_LEG")) == 0) && (ggml_cuda_info().devices[device].vmm)) {
+         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+     }
+ #endif // defined(GGML_USE_VMM)
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5201803..5fb77c8 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -7,7 +7,9 @@
+ #include "mmvq.cuh"
+ #include "convert.cuh"
+ #include "quantize.cuh"
++#include <algorithm>
+ #include <map>
++#include <vector>
+ #include <string>
+ #include "fusion.cuh"
+ #include "unary.cuh"
+@@ -1928,7 +1930,18 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     // M10_PROF: split the time into input quantization and the mat-vec itself
+     static const bool m10_prof = getenv("M10_PROF") != nullptr;
+-    struct m10_sub { std::map<std::string, std::pair<std::pair<double,double>, long>> t; ~m10_sub() { for (auto & e : t) { fprintf(stderr, "M10_SUB %-44s n=%5ld  quantize %6.1f us  matvec %6.1f us\n", e.first.c_str(), e.second.second, e.second.first.first/e.second.second, e.second.first.second/e.second.second); } } };
++    struct m10_sub {
++        // medians: the first calls include module loading and pool growth
++        std::map<std::string, std::pair<std::vector<double>, std::vector<double>>> t;
++        static double med(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size()/2]; }
++        static double avg(const std::vector<double> & v) { double sum = 0; for (double x : v) { sum += x; } return sum/v.size(); }
++        ~m10_sub() {
++            for (auto & e : t) {
++                fprintf(stderr, "M10_SUB %-36s n=%5zu  quantize median %6.1f mean %6.1f max %8.0f us  matvec median %6.1f mean %6.1f us\n", e.first.c_str(), e.second.first.size(),
++                    med(e.second.first), avg(e.second.first), *std::max_element(e.second.first.begin(), e.second.first.end()), med(e.second.second), avg(e.second.second));
++            }
++        }
++    };
+     static m10_sub m10_s;
+     int64_t m10_t0 = 0, m10_t1 = 0;
+     if (m10_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); m10_t0 = ggml_time_us(); }
+@@ -1978,7 +1991,7 @@ void ggml_cuda_mul_mat_vec_q(
+     if (m10_prof && !ids) {
+         CUDA_CHECK(cudaStreamSynchronize(stream));
+         auto & e = m10_s.t[std::string(ggml_type_name(src0->type)) + " " + std::to_string(ne00) + "x" + std::to_string(ne01) + " b" + std::to_string(ne11) + (src1->type == GGML_TYPE_F32 ? "" : " y=" + std::string(ggml_type_name(src1->type)))];
+-        e.first.first += m10_t1 - m10_t0; e.first.second += ggml_time_us() - m10_t1; e.second++;
++        e.first.push_back(m10_t1 - m10_t0); e.second.push_back(ggml_time_us() - m10_t1);
+     }
+ }
+ 
+-- 
+2.98.0
+

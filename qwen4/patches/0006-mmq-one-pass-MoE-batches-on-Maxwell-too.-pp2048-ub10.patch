@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:48:49 -0600
+Subject: [PATCH 06/16] mmq: one-pass MoE batches on Maxwell too. pp2048 ub1024
+ 86.8 -> 162.8 (controls 87.0/86.6)
+
+---
+ ggml/src/ggml-cuda/mmq.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 988b2ee..40f0b2a 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -463,7 +463,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
+         // for MoE, mmq is faster even without native dp4a
+         // TODO: check if cards older than pascal might benefit from this as well
+-        return cc >= GGML_CUDA_CC_PASCAL && n_experts > 0;
++        // Maxwell too, M10_MMQ_MOE=0 turns it off (the sorted fallback needs host syncs and one MUL_MAT per expert)
++        static const bool m10_moe = getenv("M10_MMQ_MOE") == nullptr || atoi(getenv("M10_MMQ_MOE")) > 0;
++        return (cc >= GGML_CUDA_CC_PASCAL || m10_moe) && n_experts > 0;
+     }
+ 
+ #ifdef GGML_CUDA_FORCE_MMQ
+-- 
+2.98.0
+

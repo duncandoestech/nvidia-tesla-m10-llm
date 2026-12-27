@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:55:27 -0600
+Subject: [PATCH 13/16] M10_SPLIT_EXPERTS=1: every GPU holds whole experts,
+ tile width from the calls per expert of the whole model. Q4 on 4 dies: 19K
+ read 149.4 -> 172.2, decode 21.2 -> 20.9/20.6
+
+---
+ ggml/src/ggml-backend-meta.cpp  | 21 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu | 26 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq.cu       |  5 ++++-
+ src/llama-model.cpp             | 14 ++++++++++++++
+ 4 files changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 09c2100..22b518e 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -641,6 +641,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             GGML_ASSERT(split_states_equal(src_ss[0], src_ss[1]));
+             return src_ss[0];
+         }
++        // whole experts split across devices: a device writes zeros for the slots of the experts it does not hold,
++        // so up and gate can be treated as mirrored until the down projection, whose results add up to the full one
++        if (tensor->op == GGML_OP_MUL_MAT_ID && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
++                src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++            const bool is_down = strstr(tensor->src[0]->name, "ffn_down_exps") != nullptr;
++            return {is_down && !assume_sync ? GGML_BACKEND_SPLIT_AXIS_PARTIAL : GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
++        }
+         // batched matmul with the batches split across devices and a replicated activation
+         if (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 && src_ss[0].axis < GGML_MAX_DIMS &&
+                 src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+@@ -1397,6 +1404,20 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+         }
+         t_ij->flags = tensor->flags;
+         memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
++        if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_backend_buffer_is_meta(tensor->src[0]->buffer)) {
++            const ggml_backend_meta_split_state ss_exps = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ true);
++            if (ss_exps.axis == GGML_BACKEND_SPLIT_AXIS_2) {
++                // last op param: 1 + first expert of this device, see ggml_cuda_localize_expert_ids
++                constexpr int i_param = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1;
++                GGML_ASSERT(ss_exps.n_segments == 1 && tensor->op_params[i_param] == 0 && tensor->op_params[i_param - 1] == 0);
++                int64_t first = 0;
++                for (size_t k = 0; k < j; k++) {
++                    first += ss_exps.ne[k];
++                }
++                t_ij->op_params[i_param]     = 1 + (int32_t) first;
++                t_ij->op_params[i_param - 1] = (int32_t) tensor->src[0]->ne[2]; // experts of all devices
++            }
++        }
+         ggml_set_name(t_ij, tensor->name);
+         t_ij->buffer = simple_buf;
+         t_ij->view_src = tensor->view_src;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 493de01..9dbb675 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -72,6 +72,7 @@
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml.h"
+ 
++#include <unordered_set>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -2697,6 +2698,29 @@ struct m10_prof {
+ };
+ static m10_prof g_m10_prof;
+ 
++static __global__ void ggml_cuda_localize_expert_ids_kernel(char * ids, const int ne0, const int ne1, const size_t nb0, const size_t nb1, const int first, const int count) {
++    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < (int64_t) ne0*ne1; i += (int64_t) gridDim.x*blockDim.x) {
++        int32_t * id = (int32_t *) (ids + (i % ne0)*nb0 + (i / ne0)*nb1);
++        const int local = *id - first;
++        *id = local >= 0 && local < count ? local : -1;
++    }
++}
++
++// The device holds the experts [first, first + src0->ne[2]) only: rewrite the ids in place before the first MUL_MAT_ID that reads them.
++// The other experts get -1, which all MUL_MAT_ID kernels skip and write as zeros.
++static void ggml_cuda_localize_expert_ids(ggml_backend_cuda_context & ctx, const ggml_tensor * node, std::unordered_set<const ggml_tensor *> & done) {
++    constexpr int i_param = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1;
++    if (node->op != GGML_OP_MUL_MAT_ID || node->op_params[i_param] == 0 || !done.insert(node->src[2]).second) {
++        return;
++    }
++    const ggml_tensor * ids = node->src[2];
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
++    const int blocks = (int) std::min<int64_t>(40, (ggml_nelements(ids) + 255)/256);
++    ggml_cuda_localize_expert_ids_kernel<<<blocks, 256, 0, ctx.stream()>>>((char *) ids->data, ids->ne[0], ids->ne[1], ids->nb[0], ids->nb[1],
++        node->op_params[i_param] - 1, node->src[0]->ne[2]);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -2735,6 +2759,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     };
+ 
+     while (!graph_evaluated_or_captured) {
++        std::unordered_set<const ggml_tensor *> localized_ids;
+         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
+         // With the use of CUDA graphs, the execution will be performed by the graph launch.
+         if (!use_cuda_graph || cuda_graph_update_required) {
+@@ -2857,6 +2882,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 const int64_t m10_t0 = g_m10_prof.on ? ggml_time_us() : 0;
+                 const auto m10_mark = [&](int skipped) { if (g_m10_prof.on) { CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); g_m10_prof.add(cuda_ctx->device, node, (double)(ggml_time_us() - m10_t0), skipped); } };
+ 
++                ggml_cuda_localize_expert_ids(*cuda_ctx, node, localized_ids);
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 // only the first node of a fused group can join
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 40f0b2a..2d5bad4 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -260,7 +260,10 @@ void ggml_cuda_mul_mat_q(
+             ncols_opt = ne12;
+ 
+             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
++            // If the experts are split across GPUs, only the calls to the experts of this GPU land here.
++            const int     n_experts_all = dst->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 2];
++            const int64_t n_experts     = n_experts_all > 0 ? n_experts_all : ne02;
++            ncols_opt = (ne12*n_expert_used + n_experts - 1) / n_experts;
+             if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
+                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 0d41abe..a05b0e8 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -593,7 +593,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         return {axis, tensor_axis_0, il, rotation};
+     };
+ 
++    // M10_SPLIT_EXPERTS=1: every device holds whole experts. K-quants have blocks of 256, so the 512 wide experts only split in 2 by rows
++    static const std::regex pattern_ffn_exps_weight("blk\\.\\d*\\.ffn_(up|gate|down)_exps.weight");
++    static const bool split_experts_env = getenv("M10_SPLIT_EXPERTS") != nullptr && atoi(getenv("M10_SPLIT_EXPERTS")) != 0;
++    const bool split_experts = split_experts_env && std::regex_match(tensor_name, pattern_ffn_exps_weight);
++
+     auto get_tensor_config = [&]() -> tensor_config {
++        if (split_experts) {
++            return {GGML_BACKEND_SPLIT_AXIS_2, tensor, 0, 0};
++        }
+         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
+             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+@@ -751,6 +759,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
+     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
++        if (split_experts) {
++            return {{tensor->ne[axis], 1}};
++        }
+         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
+             // the conv state holds the q, k and v windows one after the other
+             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
+@@ -885,6 +896,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     };
+ 
+     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
++        if (split_experts) {
++            return {1};
++        }
+         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+         if (is_glm5_next && hparams.is_recr(il)) {
+             // KDA, each device holds whole heads
+-- 
+2.98.0
+

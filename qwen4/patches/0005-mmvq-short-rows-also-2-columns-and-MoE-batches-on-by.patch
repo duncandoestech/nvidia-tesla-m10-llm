@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:26:40 -0600
+Subject: [PATCH 05/16] mmvq short rows: also 2+ columns and MoE batches, on by
+ default. mtp1 code 19.7 -> 22.9, prose 17.6 -> 20.6
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 50 ++++++++++++++++----------------------
+ 1 file changed, 21 insertions(+), 29 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 280a386..5201803 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1295,7 +1295,7 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ }
+ 
+-// One column, rows of a single weight block (K == qk). One block needs only qi/vdr threads of a warp, mul_mat_vec_q leaves the
++// Rows of a single weight block (K == qk). Several columns are passed as samples that share the weights. One block needs only qi/vdr threads of a warp, mul_mat_vec_q leaves the
+ // others idle. Here each group of qi/vdr threads takes 4 rows of its own, and every warp of the CUDA block has its own rows.
+ template <ggml_type type>
+ static constexpr __host__ __device__ int mmvq_short_lanes() {
+@@ -1308,7 +1308,7 @@ static __global__ void mul_mat_vec_q_short(
+         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, float * __restrict__ dst,
+         const uint3 nchannels_y, const uint32_t stride_row_x, const uint3 channel_ratio,
+         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+-        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst, const uint32_t ids_stride) {
+     constexpr int lanes     = mmvq_short_lanes<type>(); // threads per weight block
+     constexpr int nrows     = 4;                        // rows per group of lanes
+     constexpr int ngroups   = nwarps*32/lanes;
+@@ -1322,7 +1322,7 @@ static __global__ void mul_mat_vec_q_short(
+     uint32_t channel_x;
+     uint32_t channel_y;
+     if (ids) {
+-        const int32_t id = ids[channel_dst];
++        const int32_t id = ids[channel_dst + sample_dst*ids_stride];
+         if (id < 0) {
+             // a negative id skips the expert, its rows of the result are zero
+             if (lane < nrows) {
+@@ -1555,6 +1555,24 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return idle * 8 <= iters_wide * 2;
+     };
+ 
++    // Maxwell only. M10_SMALLK=0 turns it off
++    if constexpr (mmvq_short_lanes<type>() >= 4 && mmvq_short_lanes<type>() <= 16) {
++        static const bool use_short = getenv("M10_SMALLK") == nullptr || atoi(getenv("M10_SMALLK")) > 0;
++        constexpr int rows = 32/mmvq_short_lanes<type>()*4;
++        const bool fused = fusion.gate || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up;
++        const bool cols  = ncols_dst > 1; // columns take the place of the samples
++        if (table_id == MMVQ_PARAMETERS_MAXWELL && use_short && blocks_per_row_x == 1 && nrows_x % rows == 0 && !fused &&
++                type_dst == GGML_TYPE_F32 && (!cols || (nsamples_dst == 1 && (has_ids || ncols_dst <= 4)))) {
++            const int nz = cols ? ncols_dst : nsamples_dst;
++            const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
++                dim3(nrows_x/rows, nchannels_dst, nz), dim3(32, 1, 1), 0, stream);
++            ggml_cuda_kernel_launch(mul_mat_vec_q_short<type, 1>, params, vx, vy, ids, (float *) dst, nchannels_y_fd, stride_row_x, channel_ratio_fd,
++                stride_channel_x, stride_channel_y, stride_channel_dst, cols ? init_fastdiv_values(nz) : sample_ratio_fd,
++                stride_sample_x, cols ? stride_col_y : stride_sample_y, cols ? stride_col_dst : stride_sample_dst, ids_stride);
++            return;
++        }
++    }
++
+     if (has_ids && ncols_dst > 1) {
+         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
+         mul_mat_vec_q_moe_launch<type>(
+@@ -1570,32 +1588,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
+             // static, else MSVC lambda capture breaks the constexpr uses below
+             static constexpr int c_ncols_dst = 1;
+ 
+-            // Maxwell only. M10_SMALLK: warps per CUDA block for rows of one weight block, 0 = off
+-            if constexpr (mmvq_short_lanes<type>() >= 4 && mmvq_short_lanes<type>() <= 16) {
+-                static const int short_warps = getenv("M10_SMALLK") ? atoi(getenv("M10_SMALLK")) : 0;
+-                const bool fused = fusion.gate || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up;
+-                if (table_id == MMVQ_PARAMETERS_MAXWELL && short_warps > 0 && blocks_per_row_x == 1 && !fused && type_dst == GGML_TYPE_F32) {
+-                    const auto launch_short = [&](auto kernel, const int nwarps) {
+-                        const int rows = nwarps*32/mmvq_short_lanes<type>()*4;
+-                        if (nrows_x % rows != 0) {
+-                            return false;
+-                        }
+-                        const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
+-                            dim3(nrows_x/rows, nchannels_dst, nsamples_dst), dim3(nwarps*32, 1, 1), 0, stream);
+-                        ggml_cuda_kernel_launch(kernel, params, vx, vy, ids, (float *) dst, nchannels_y_fd, stride_row_x, channel_ratio_fd,
+-                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+-                            stride_sample_x, stride_sample_y, stride_sample_dst);
+-                        return true;
+-                    };
+-                    const bool launched = short_warps >= 4 ? launch_short(mul_mat_vec_q_short<type, 4>, 4) :
+-                                          short_warps >= 2 ? launch_short(mul_mat_vec_q_short<type, 2>, 2) :
+-                                                             launch_short(mul_mat_vec_q_short<type, 1>, 1);
+-                    if (launched) {
+-                        return;
+-                    }
+-                }
+-            }
+-
+             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
+             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+                 constexpr bool c_small_k = decltype(small_k_tag)::value;
+-- 
+2.98.0
+

@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:19:22 -0600
+Subject: [PATCH 01/16] M10: 1w x 4r mmvq, vmad dp4a, no-spill moe,
+ AR/graphs/fusion switches, profiler
+
+---
+ ggml/src/ggml-cuda/allreduce.cu    |  4 ++--
+ ggml/src/ggml-cuda/common-math.cuh | 10 ++++++++++
+ ggml/src/ggml-cuda/fusion.cu       |  2 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu    | 32 +++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cu         | 32 +++++++++++++++++++++++++++---
+ 5 files changed, 73 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 2c7bfc3..a727096 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -170,7 +170,7 @@ static __global__ void ggml_cuda_ar_kernel(
+ #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+             __nanosleep(100);
+ #else
+-            NO_DEVICE_CODE;
++            for (volatile int i = 0; i < 4; ++i) { } // no __nanosleep below sm_70
+ #endif // GGML_USE_HIP
+         }
+     }
+@@ -411,7 +411,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     // __builtin_amdgcn_s_sleep (AMD).
+     for (size_t i = 0; i < n_devices; ++i) {
+         const int cc = ggml_cuda_info().devices[devices[i]].cc;
+-        if (cc < GGML_CUDA_CC_VOLTA) {
++        if (cc < GGML_CUDA_CC_VOLTA && getenv("M10_AR") == nullptr) {
+             GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= %d "
+                            "(device %d has cc=%d); falling back\n",
+                            __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
+diff --git a/ggml/src/ggml-cuda/common-math.cuh b/ggml/src/ggml-cuda/common-math.cuh
+index 51efa28..4a8865c 100644
+--- a/ggml/src/ggml-cuda/common-math.cuh
++++ b/ggml/src/ggml-cuda/common-math.cuh
+@@ -61,9 +61,19 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+ #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
+     return __dp4a(a, b, c);
+ #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
++    // native VMAD.S8.S8 on sm_50
++    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
++        : "+r"(c) : "r"(a), "r"(b));
++    return c;
++#else
+     const int8_t * a8 = (const int8_t *) &a;
+     const int8_t * b8 = (const int8_t *) &b;
+     return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
++#endif
+ #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
+ 
+ #endif // defined(GGML_USE_HIP)
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..d73db9b 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -168,7 +168,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+ 
+     // fusion is not universally faster on Pascal
+-    if (cc < GGML_CUDA_CC_VOLTA) {
++    if (cc < GGML_CUDA_CC_VOLTA && getenv("M10_FUSION") == nullptr) {
+         return false;
+     }
+     //we only support fusion for ncols_dst = 1
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a9a4d86..b6a2ce8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2657,6 +2657,32 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++// M10_PROF=1: sync after every node and add up the time per op (serialises the GPU, for finding hot spots only)
++struct m10_prof {
++    bool on = getenv("M10_PROF") != nullptr;
++    std::map<std::string, std::pair<double, long>> t[GGML_CUDA_MAX_DEVICES];
++    std::map<std::string, double> skip;
++    void add(int dev, const ggml_tensor * n, double us) {
++        std::string k = ggml_op_name(n->op);
++        if (n->op == GGML_OP_UNARY) { k += std::string(".") + ggml_unary_op_name(ggml_get_unary_op(n)); }
++        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
++            k += std::string(" ") + ggml_type_name(n->src[0]->type) + " " + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]) + "x" + std::to_string(n->src[0]->ne[2]) + " b" + std::to_string(n->src[1]->ne[1]);
++        }
++        auto & e = t[dev][k]; e.first += us; e.second++;
++    }
++    ~m10_prof() {
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            if (t[d].empty()) { continue; }
++            std::vector<std::pair<double, std::string>> v; double sum = 0; long c = 0;
++            for (auto & e : t[d]) { v.push_back({e.second.first, e.first + "  n=" + std::to_string(e.second.second)}); sum += e.second.first; c += e.second.second; }
++            std::sort(v.rbegin(), v.rend());
++            fprintf(stderr, "M10_PROF dev %d total %.1f ms, %ld nodes\n", d, sum/1e3, c);
++            for (size_t i = 0; i < v.size() && i < 40; i++) { fprintf(stderr, "M10_PROF dev %d %9.2f ms %5.1f%%  %s\n", d, v[i].first/1e3, 100*v[i].first/sum, v[i].second.c_str()); }
++        }
++    }
++};
++static m10_prof g_m10_prof;
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -2814,6 +2840,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
++                const int64_t m10_t0 = g_m10_prof.on ? ggml_time_us() : 0;
++                const auto m10_mark = [&]() { if (g_m10_prof.on) { CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); g_m10_prof.add(cuda_ctx->device, node, (double)(ggml_time_us() - m10_t0)); } };
+ 
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+@@ -2830,6 +2858,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
+ #endif
+                     i += nodes_to_skip;
++                    m10_mark();
+                     continue;
+                 }
+ #ifndef NDEBUG
+@@ -2854,6 +2883,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
++                m10_mark();
+ 
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+@@ -2900,7 +2930,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && getenv("M10_GRAPHS") == nullptr) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index e27db82..dab40c3 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -109,7 +109,8 @@ enum mmvq_parameter_table_id {
+     MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
+     MMVQ_PARAMETERS_RDNA4,
+     MMVQ_PARAMETERS_GB10,
+-    MMVQ_PARAMETERS_ORIN
++    MMVQ_PARAMETERS_ORIN,
++    MMVQ_PARAMETERS_MAXWELL
+ };
+ 
+ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+@@ -133,6 +134,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+     return MMVQ_PARAMETERS_ORIN;
+ #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+     return MMVQ_PARAMETERS_PASCAL_DP4A;
++#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
++    return MMVQ_PARAMETERS_MAXWELL;
+ #else
+     return MMVQ_PARAMETERS_GENERIC;
+ #endif
+@@ -169,6 +172,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+         return MMVQ_PARAMETERS_PASCAL_DP4A;
+     }
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL) {
++        return MMVQ_PARAMETERS_MAXWELL;
++    }
+     return MMVQ_PARAMETERS_GENERIC;
+ }
+ 
+@@ -516,6 +522,9 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ }
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
++    if (table_id == MMVQ_PARAMETERS_MAXWELL) {
++        return 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+@@ -683,6 +692,10 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+ }
+ 
+ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
++    // Maxwell has no dp4a: MMVQ is compute bound. 1 warp x 4 rows reuses the q8_1 loads and skips the shared memory reduction.
++    if (table_id == MMVQ_PARAMETERS_MAXWELL) {
++        return ncols_dst <= 8 ? 4 : 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_RDNA2) {
+         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
+             case 2:
+@@ -1177,7 +1190,14 @@ static __global__ void mul_mat_vec_q_moe(
+ 
+     // Write results
+     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+-        float result = tmp[threadIdx.x];
++        // Index tmp with a compile-time i, threadIdx.x indexing puts it in local memory.
++        float result = tmp[0];
++#pragma unroll
++        for (int i = 1; i < c_rows_per_block; ++i) {
++            if (threadIdx.x == i) {
++                result = tmp[i];
++            }
++        }
+         if constexpr (has_fusion) {
+             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
+ 
+@@ -1190,7 +1210,13 @@ static __global__ void mul_mat_vec_q_moe(
+                 result += x_bias[bias_idx];
+             }
+             if (use_gate) {
+-                float gate_value = tmp_gate[threadIdx.x];
++                float gate_value = tmp_gate[0];
++#pragma unroll
++                for (int i = 1; i < c_rows_per_block; ++i) {
++                    if (threadIdx.x == i) {
++                        gate_value = tmp_gate[i];
++                    }
++                }
+                 if constexpr (type == GGML_TYPE_NVFP4) {
+                     if (gate_scale) {
+                         gate_value *= gate_scale[channel_x];
+-- 
+2.98.0
+

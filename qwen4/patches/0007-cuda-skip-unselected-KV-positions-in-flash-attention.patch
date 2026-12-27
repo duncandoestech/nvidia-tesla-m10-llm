@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:51:11 -0600
+Subject: [PATCH 07/16] cuda: skip unselected KV positions in flash attention
+ on Maxwell (n_kv_max hint), q8_0 row conversion without fp16 math;
+ M10_SPARSE=0 turns it off 19K read: prefill 105.0 -> 124.5, decode 15.0 ->
+ 19.2 tok/s; short prompts unchanged
+
+---
+ ggml/src/ggml-cuda/convert.cu     | 12 +++++++++---
+ ggml/src/ggml-cuda/fattn-tile.cu  |  5 -----
+ ggml/src/ggml-cuda/fattn-tile.cuh | 12 +++++++-----
+ ggml/src/ggml-cuda/fattn.cu       | 17 +++++++++++++++--
+ tests/test-backend-ops.cpp        | 12 ++++++++++++
+ 5 files changed, 43 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 1c047d0..1bc883d 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -49,7 +49,7 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
+ template <bool need_check, bool has_rows>
+ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
+         const int32_t * __restrict__ rows, const int64_t n_rows) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
++#ifdef __CUDA_ARCH__
+     constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
+ 
+     const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+@@ -89,12 +89,18 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
+         i8x2 qs;
+         ggml_cuda_memcpy_1<2>(&qs, (const int8_t *) (b0 + 1) + 2*(threadIdx.x % (QK8_0/2)));
+ 
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
++#else
++        // no fp16 math before Pascal: the fp32 product is exact, so this rounds the same way
++        const float df = __half2float(d);
++        y2[iy/2 + threadIdx.x] = make_half2(__float2half(df*qs.x), __float2half(df*qs.y));
++#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+     }
+ #else
+     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
+     NO_DEVICE_CODE;
+-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
++#endif // __CUDA_ARCH__
+ }
+ 
+ template<typename dst_t>
+@@ -711,7 +717,7 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+ }
+ 
+ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+-    if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++    if (type == GGML_TYPE_Q8_0) {
+         return dequantize_block_q8_0_f16_rows_cuda;
+     }
+     return nullptr;
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index 63cb6ce..fc4a10e 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -88,12 +88,7 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
+         return false;
+     }
+ 
+-#ifdef GGML_USE_HIP
+     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
+-#else
+-    GGML_UNUSED(cc);
+-    return true;
+-#endif // GGML_USE_HIP
+ }
+ 
+ // Whether the tile kernel is preferred over the vector and WMMA kernels for quantized K/V data, the caller checks the GPU.
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index a4a33ae..922e5e0 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -431,18 +431,20 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
+     return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
+ }
+ 
+-#ifdef GGML_USE_HIP
+ // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
+ // Sparse attention is only implemented for FP16 data.
+ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
++#ifndef GGML_USE_HIP
++    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == 256 && DV == 256 && ncols2 == 8 && !use_logit_softcap;
++#else
+     return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
+            ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
++#endif // GGML_USE_HIP
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+-#endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+@@ -811,12 +813,12 @@ static __global__ void flash_attn_tile(
+ 
+     // Skip unused kernel variants for faster compilation:
+ 
+-#ifndef GCN
++#if !defined(GCN) && !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL)
+     if constexpr (use_sparse) {
+         NO_DEVICE_CODE;
+         return;
+     }
+-#endif // GCN
++#endif // !GCN && !Maxwell
+ 
+     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
+ 
+@@ -1195,7 +1197,6 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
+-#ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+@@ -1207,6 +1208,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++#ifdef GGML_USE_HIP
+     // Limit indexed bias tile widths to avoid spilling registers on AMD.
+     // TODO: select the tile width in one function.
+     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 718f40b..42f020f 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -284,7 +284,6 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+ #endif // !defined(GGML_USE_MUSA)
+ }
+ 
+-#ifdef GGML_USE_HIP
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+     const ggml_tensor * Q    = dst->src[0];
+     const ggml_tensor * K    = dst->src[1];
+@@ -301,6 +300,16 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+         return false;
+     }
+ 
++    // Without tensor cores the tile kernel is the only one that can skip the unselected positions.
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_PASCAL) {
++        static const bool enabled = getenv("M10_SPARSE") == nullptr || atoi(getenv("M10_SPARSE")) != 0;
++        float logit_softcap = 0.0f;
++        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++        // same conditions as ggml_cuda_flash_attn_ext_tile_may_use_sparse, and those of the GQA tiles
++        return enabled && DKQ == 256 && DV == 256 && logit_softcap == 0.0f && (Q->ne[2]/K->ne[2]) % 8 == 0 &&
++            n_kv % FATTN_KQ_STRIDE == 0 && 2*int64_t(n_kv_max) <= n_kv;
++    }
++
+     if (GGML_CUDA_CC_IS_GCN(cc)) {
+         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
+         if (n_kv_max > n_kv/4) {
+@@ -347,7 +356,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ 
+     return false;
+ }
+-#endif // GGML_USE_HIP
+ 
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
+@@ -1031,6 +1039,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && gqa_opt_applies &&
++            ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
++        return BEST_FATTN_KERNEL_TILE;
++    }
++
+     // If there are no tensor cores available, use the generic tile kernel:
+     if (can_use_vector_kernel) {
+         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index cb820b5..239422c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13151,6 +13151,18 @@ static const ggml_type other_types[] = {
+ // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
++
++    // qwen4exp QSA with the n_kv_max hint, one KV head per device with a tensor split
++    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int64_t kv : {4352, 16384}) {
++            for (int64_t nh : {1, 2}) {
++                for (int64_t nb : {1, 2, 33, 256}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, true, false, 2051));
++                }
++            }
++        }
++    }
++
+     std::default_random_engine rng(0);
+ 
+     // unary ops
+-- 
+2.98.0
+

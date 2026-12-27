@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:02:17 -0600
+Subject: [PATCH 03/16] profiler: split timing, node sequence
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  3 +++
+ ggml/src/ggml-cuda/mmvq.cu      | 16 ++++++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 61f9a8c..991f1e6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2670,6 +2670,9 @@ struct m10_prof {
+             k += std::string(" ") + ggml_type_name(n->src[0]->type) + " " + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]) + "x" + std::to_string(n->src[0]->ne[2]) + " b" + std::to_string(n->src[1]->ne[1]);
+         }
+         auto & e = t[dev][k]; e.first += us; e.second++;
++        // M10_PROF=2: also print device 0's raw node sequence (gap = host time since the previous node ended)
++        static const bool seq = atoi(getenv("M10_PROF") ? getenv("M10_PROF") : "0") >= 2;
++        if (seq && dev == 0) { static int64_t last = 0; const int64_t now = ggml_time_us(); fprintf(stderr, "M10_SEQ %7.0f us gap %6.0f  %s | %s\n", us, (double)(now - last) - us, k.c_str(), n->name); last = now; }
+     }
+     ~m10_prof() {
+         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 8962820..776c9b5 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -7,6 +7,8 @@
+ #include "mmvq.cuh"
+ #include "convert.cuh"
+ #include "quantize.cuh"
++#include <map>
++#include <string>
+ #include "fusion.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+@@ -1792,6 +1794,13 @@ void ggml_cuda_mul_mat_vec_q(
+         }
+     }
+ 
++    // M10_PROF: split the time into input quantization and the mat-vec itself
++    static const bool m10_prof = getenv("M10_PROF") != nullptr;
++    struct m10_sub { std::map<std::string, std::pair<std::pair<double,double>, long>> t; ~m10_sub() { for (auto & e : t) { fprintf(stderr, "M10_SUB %-44s n=%5ld  quantize %6.1f us  matvec %6.1f us\n", e.first.c_str(), e.second.second, e.second.first.first/e.second.second, e.second.first.second/e.second.second); } } };
++    static m10_sub m10_s;
++    int64_t m10_t0 = 0, m10_t1 = 0;
++    if (m10_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); m10_t0 = ggml_time_us(); }
++
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+@@ -1805,6 +1814,8 @@ void ggml_cuda_mul_mat_vec_q(
+         src1_q8_1_d = src1_q8_1.get();
+     }
+ 
++    if (m10_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); m10_t1 = ggml_time_us(); }
++
+     const int64_t s01 = src0->nb[1] / ts_src0;
+     const int64_t s11 = ne10_padded / QK8_1;
+     const int64_t s1  =  dst->nb[1] / ts_dst;
+@@ -1832,6 +1843,11 @@ void ggml_cuda_mul_mat_vec_q(
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
++    if (m10_prof && !ids) {
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        auto & e = m10_s.t[std::string(ggml_type_name(src0->type)) + " " + std::to_string(ne00) + "x" + std::to_string(ne01) + " b" + std::to_string(ne11) + (src1->type == GGML_TYPE_F32 ? "" : " y=" + std::string(ggml_type_name(src1->type)))];
++        e.first.first += m10_t1 - m10_t0; e.first.second += ggml_time_us() - m10_t1; e.second++;
++    }
+ }
+ 
+ void ggml_cuda_op_mul_mat_vec_q(
+-- 
+2.98.0
+

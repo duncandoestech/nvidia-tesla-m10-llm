@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:02:15 -0600
+Subject: [PATCH 14/16] M10_SPLIT_HEADS=1: K/V mirrored, 4 Q heads per GPU;
+ unpack only the needed rows of one head of an interleaved q8_0 cache; sparse
+ tile kernel for GQA 4. Q4 on 4 dies, no MTP: 19K read 171.1 -> 179.8, decode
+ unchanged; ppl 7x8192 3.2477 -> 3.2507 (+/-0.041)
+
+---
+ ggml/src/ggml-backend-meta.cpp      | 15 +++++++++++++
+ ggml/src/ggml-cuda/convert.cu       | 33 +++++++++++++++++++++--------
+ ggml/src/ggml-cuda/convert.cuh      |  3 +++
+ ggml/src/ggml-cuda/fattn-common.cuh | 14 ++++++++++--
+ ggml/src/ggml-cuda/fattn-tile.cuh   |  7 ++++--
+ ggml/src/ggml-cuda/fattn.cu         | 21 +++++++++++++++++-
+ src/llama-model.cpp                 | 24 +++++++++++++++++++++
+ tests/test-backend-ops.cpp          |  3 ++-
+ 8 files changed, 105 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 22b518e..b606745 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1418,6 +1418,21 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+                 t_ij->op_params[i_param - 1] = (int32_t) tensor->src[0]->ne[2]; // experts of all devices
+             }
+         }
++        if (tensor->op == GGML_OP_FLASH_ATTN_EXT && split_dim == GGML_BACKEND_SPLIT_AXIS_1 && tensor->src[1]->ne[2] > 1 &&
++                ggml_backend_buffer_is_meta(tensor->src[0]->buffer) && ggml_backend_buffer_is_meta(tensor->src[1]->buffer) &&
++                ggml_backend_meta_get_split_state(tensor->src[1], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++            // more devices than K/V heads: the Q heads of a device share one of the mirrored K/V heads
++            const ggml_backend_meta_split_state ss_q = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ true);
++            GGML_ASSERT(ss_q.axis == GGML_BACKEND_SPLIT_AXIS_2 && ss_q.n_segments == 1);
++            int64_t first = 0;
++            for (size_t k = 0; k < j; k++) {
++                first += ss_q.ne[k]*ss_q.nr[0];
++            }
++            const int64_t n_heads = ss_q.ne[j]*ss_q.nr[0];
++            const int64_t gqa     = tensor->src[0]->ne[2]/tensor->src[1]->ne[2];
++            GGML_ASSERT(n_heads > 0 && first/gqa == (first + n_heads - 1)/gqa);
++            t_ij->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1] = 1 + (int32_t) (first/gqa);
++        }
+         ggml_set_name(t_ij, tensor->name);
+         t_ij->buffer = simple_buf;
+         t_ij->view_src = tensor->view_src;
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 1bc883d..152d802 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -45,14 +45,16 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
+     }
+ }
+ 
+-// has_rows: rows of k elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
++// has_rows: rows of k elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries),
++//           or of row x if rows is null. The rows of vx are s_row ints apart, those of y are contiguous.
+ template <bool need_check, bool has_rows>
+ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
+-        const int32_t * __restrict__ rows, const int64_t n_rows) {
++        const int32_t * __restrict__ rows, const int64_t n_rows, const int64_t s_row) {
+ #ifdef __CUDA_ARCH__
+     constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
+ 
+-    const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
++    // the casts matter: blockIdx.x is unsigned, without them a negative entry turns into a huge row
++    const int64_t i01   = !has_rows ? 0 : !rows ? (int64_t) blockIdx.x : blockIdx.x < n_rows ? (int64_t) rows[blockIdx.x] : 0;
+     const int64_t ipart = has_rows ? blockIdx.y : blockIdx.x;
+ 
+     if (i01 < 0) {
+@@ -60,7 +62,7 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
+     }
+ 
+     const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*ipart;
+-    const int * x0 = ((int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
++    const int * x0 = ((int *) vx) + i01*s_row + ipart * nint;
+     half2 * y2 = (half2 *) (y + i01*k + i0);
+ 
+     __shared__ int vals[nint];
+@@ -98,7 +100,7 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
+ #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+     }
+ #else
+-    GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
++    GGML_UNUSED_VARS(vx, y, k, rows, n_rows, s_row);
+     NO_DEVICE_CODE;
+ #endif // __CUDA_ARCH__
+ }
+@@ -290,10 +292,10 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half *
+     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
+     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
+         const bool need_check = false;
+-        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
++        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0, 0);
+     } else {
+         const bool need_check = true;
+-        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
++        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0, 0);
+     }
+ }
+ 
+@@ -311,10 +313,10 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
+     const dim3 num_blocks(n_rows + 1, nparts, 1);
+     if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
+         const bool need_check = false;
+-        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
++        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows, ne00/QK8_0*sizeof(block_q8_0)/sizeof(int));
+     } else {
+         const bool need_check = true;
+-        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
++        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows, ne00/QK8_0*sizeof(block_q8_0)/sizeof(int));
+     }
+ }
+ 
+@@ -716,6 +718,19 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+     }
+ }
+ 
++// ne01 rows of ne00 elements that are nb1 bytes apart (one head of an interleaved K/V cache), y gets contiguous rows
++void ggml_cuda_q8_0_to_fp16_strided_rows(const void * vx, const size_t nb1, half * y, const int64_t ne00, const int64_t ne01,
++        const int32_t * rows, int64_t n_rows, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % QK8_0 == 0 && nb1 % sizeof(int) == 0 && (uintptr_t) vx % sizeof(int) == 0);
++    if (rows == nullptr || n_rows + 1 >= ne01) {
++        rows   = nullptr; // all rows
++        n_rows = ne01 - 1;
++    }
++    const int64_t nparts = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
++    GGML_ASSERT(nparts <= 65535);
++    dequantize_block_q8_0_f16<true, true><<<dim3(n_rows + 1, nparts, 1), WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows, nb1/sizeof(int));
++}
++
+ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+     if (type == GGML_TYPE_Q8_0) {
+         return dequantize_block_q8_0_f16_rows_cuda;
+diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
+index 69a385e..72c9704 100644
+--- a/ggml/src/ggml-cuda/convert.cuh
++++ b/ggml/src/ggml-cuda/convert.cuh
+@@ -37,6 +37,9 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
+ 
+ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
+ 
++void ggml_cuda_q8_0_to_fp16_strided_rows(const void * vx, size_t nb1, half * y, int64_t ne00, int64_t ne01,
++        const int32_t * rows, int64_t n_rows, cudaStream_t stream);
++
+ template<typename dst_t, typename src_t>
+  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
+     if constexpr (std::is_same_v<dst_t, src_t>) {
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 0e9a6ac..79c3628 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -848,7 +848,12 @@ void launch_fattn(
+             const int64_t s01 = nb11 / ts;
+             const int64_t s02 = nb12 / ts;
+             const int64_t s03 = nb13 / ts;
+-            to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
++            if (K->type == GGML_TYPE_Q8_0 && K->ne[2] == 1 && K->ne[3] == 1 && nb11 % sizeof(int) == 0 && (uintptr_t) K_data % sizeof(int) == 0) {
++                // one head of an interleaved cache: only the rows that the kernel reads
++                ggml_cuda_q8_0_to_fp16_strided_rows(K_data, nb11, K_f16, K->ne[0], K->ne[1], rows, n_rows, main_stream);
++            } else {
++                to_fp16(K_data, K_f16, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
++            }
+ 
+             nb11 = K->ne[0] * sizeof(half);
+             nb12 = K->ne[1] * nb11;
+@@ -889,7 +894,12 @@ void launch_fattn(
+                 const int64_t s01 = nb21 / ts;
+                 const int64_t s02 = nb22 / ts;
+                 const int64_t s03 = nb23 / ts;
+-                to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
++                if (V->type == GGML_TYPE_Q8_0 && V->ne[2] == 1 && V->ne[3] == 1 && nb21 % sizeof(int) == 0 && (uintptr_t) V_data % sizeof(int) == 0) {
++                    // one head of an interleaved cache: only the rows that the kernel reads
++                    ggml_cuda_q8_0_to_fp16_strided_rows(V_data, nb21, V_f16, V->ne[0], V->ne[1], rows, n_rows, main_stream);
++                } else {
++                    to_fp16(V_data, V_f16, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
++                }
+ 
+                 nb21 = V->ne[0] * sizeof(half);
+                 nb22 = V->ne[1] * nb21;
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index b2d6500..bd2ba58 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -436,7 +436,7 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
+ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+ #ifndef GGML_USE_HIP
+-    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == 256 && DV == 256 && ncols2 == 8 && !use_logit_softcap;
++    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == 256 && DV == 256 && (ncols2 == 4 || ncols2 == 8) && !use_logit_softcap;
+ #else
+     return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
+@@ -1304,7 +1304,10 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+     // On NVIDIA (Pascal and older) the GQA optimizations seem to be detrimental in some cases.
+     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
+     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+-    const int gqa_limit = nvidia && gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
++    // The sparse kernels exist only with them.
++    const bool sparse = type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && gqa_ratio % 4 == 0 &&
++        ggml_cuda_flash_attn_ext_tile_shall_use_sparse(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst, DKQ, DV);
++    const int gqa_limit = nvidia && gqa_ratio <= 4 && DV <= 256 && !sparse ? 16 : INT_MAX;
+     // a mask with a head dimension is not shared by the Q heads of a K/V head
+     const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 42f020f..5f88ce8 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -306,7 +306,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+         float logit_softcap = 0.0f;
+         memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+         // same conditions as ggml_cuda_flash_attn_ext_tile_may_use_sparse, and those of the GQA tiles
+-        return enabled && DKQ == 256 && DV == 256 && logit_softcap == 0.0f && (Q->ne[2]/K->ne[2]) % 8 == 0 &&
++        return enabled && DKQ == 256 && DV == 256 && logit_softcap == 0.0f && (Q->ne[2]/K->ne[2]) % 4 == 0 &&
+             n_kv % FATTN_KQ_STRIDE == 0 && 2*int64_t(n_kv_max) <= n_kv;
+     }
+ 
+@@ -1102,6 +1102,25 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++
++    // last op param: 1 + K/V head of the Q heads of this device, set by the meta backend if several devices share a mirrored K/V head
++    constexpr int i_param = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1;
++    if (dst->op_params[i_param] > 0) {
++        const int64_t head = dst->op_params[i_param] - 1;
++        ggml_tensor K = *dst->src[1];
++        ggml_tensor V = *dst->src[2];
++        GGML_ASSERT(head < K.ne[2] && K.ne[2] == V.ne[2]);
++        for (ggml_tensor * t : { &K, &V }) {
++            t->data  = (char *) t->data + head*t->nb[2];
++            t->ne[2] = 1;
++        }
++        ggml_tensor dst_head = *dst;
++        dst_head.src[1] = &K;
++        dst_head.src[2] = &V;
++        dst_head.op_params[i_param] = 0;
++        ggml_cuda_flash_attn_ext(ctx, &dst_head);
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index a05b0e8..a688d91 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -598,10 +598,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     static const bool split_experts_env = getenv("M10_SPLIT_EXPERTS") != nullptr && atoi(getenv("M10_SPLIT_EXPERTS")) != 0;
+     const bool split_experts = split_experts_env && std::regex_match(tensor_name, pattern_ffn_exps_weight);
+ 
++    // M10_SPLIT_HEADS=1: with more devices than K/V heads, mirror K and V and split only the Q heads
++    static const bool split_heads_env = getenv("M10_SPLIT_HEADS") != nullptr && atoi(getenv("M10_SPLIT_HEADS")) != 0;
++    const auto split_heads = [&](uint32_t il) {
++        return split_heads_env && ud->model->arch == LLM_ARCH_QWEN4EXP && !hparams.is_recr(il) &&
++            ud->n_devices > hparams.n_head_kv(il) && ud->n_devices % hparams.n_head_kv(il) == 0 && hparams.n_head(il) % ud->n_devices == 0;
++    };
++
+     auto get_tensor_config = [&]() -> tensor_config {
+         if (split_experts) {
+             return {GGML_BACKEND_SPLIT_AXIS_2, tensor, 0, 0};
+         }
++        if (split_heads_env && ud->model->arch == LLM_ARCH_QWEN4EXP &&
++                (std::regex_match(tensor_name, pattern_kv_weight) || std::regex_match(tensor_name, pattern_kv_cache))) {
++            const tensor_config tc = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++            if (split_heads(tc.il)) {
++                return tc;
++            }
++        }
+         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
+             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+@@ -899,6 +913,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         if (split_experts) {
+             return {1};
+         }
++        if (split_heads(il)) {
++            const int64_t n_embd_dev = hparams.n_head(il)/ud->n_devices * hparams.n_embd_head_k(il);
++            GGML_ASSERT(n_embd_dev % blck_size == 0);
++            if (std::regex_match(tensor_name, pattern_q_weight)) {
++                return {2*n_embd_dev}; // query and gate
++            }
++            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
++                return {n_embd_dev};
++            }
++        }
+         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+         if (is_glm5_next && hparams.is_recr(il)) {
+             // KDA, each device holds whole heads
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 4a93431..2ad4a08 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13157,7 +13157,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         for (int64_t kv : {4352, 16384}) {
+             for (int64_t nh : {1, 2}) {
+                 for (int64_t nb : {1, 2, 33, 256}) {
+-                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, true, false, 2051));
++                    for (int64_t gqa : {4, 8})
++                        test_cases.emplace_back(new test_flash_attn_ext(256, 256, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, true, false, 2051));
+                 }
+             }
+         }
+-- 
+2.98.0
+

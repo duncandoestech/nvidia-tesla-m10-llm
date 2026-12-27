@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:51:23 -0600
+Subject: [PATCH 02/16] wide rows (rejected, off by default), profiler
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  9 +++++----
+ ggml/src/ggml-cuda/mmvq.cu      | 10 ++++++++--
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b6a2ce8..61f9a8c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2662,8 +2662,9 @@ struct m10_prof {
+     bool on = getenv("M10_PROF") != nullptr;
+     std::map<std::string, std::pair<double, long>> t[GGML_CUDA_MAX_DEVICES];
+     std::map<std::string, double> skip;
+-    void add(int dev, const ggml_tensor * n, double us) {
++    void add(int dev, const ggml_tensor * n, double us, int skipped) {
+         std::string k = ggml_op_name(n->op);
++        if (skipped) { k = "[fused+" + std::to_string(skipped) + "] " + k; }
+         if (n->op == GGML_OP_UNARY) { k += std::string(".") + ggml_unary_op_name(ggml_get_unary_op(n)); }
+         if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+             k += std::string(" ") + ggml_type_name(n->src[0]->type) + " " + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]) + "x" + std::to_string(n->src[0]->ne[2]) + " b" + std::to_string(n->src[1]->ne[1]);
+@@ -2841,7 +2842,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+                 const int64_t m10_t0 = g_m10_prof.on ? ggml_time_us() : 0;
+-                const auto m10_mark = [&]() { if (g_m10_prof.on) { CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); g_m10_prof.add(cuda_ctx->device, node, (double)(ggml_time_us() - m10_t0)); } };
++                const auto m10_mark = [&](int skipped) { if (g_m10_prof.on) { CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); g_m10_prof.add(cuda_ctx->device, node, (double)(ggml_time_us() - m10_t0), skipped); } };
+ 
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+@@ -2858,7 +2859,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
+ #endif
+                     i += nodes_to_skip;
+-                    m10_mark();
++                    m10_mark(nodes_to_skip);
+                     continue;
+                 }
+ #ifndef NDEBUG
+@@ -2883,7 +2884,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
+-                m10_mark();
++                m10_mark(0);
+ 
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index dab40c3..8962820 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -523,7 +523,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+     if (table_id == MMVQ_PARAMETERS_MAXWELL) {
+-        return 1;
++        return halve_iters && ncols_dst == 1 ? 4 : 1; // halve_iters: few long rows, see should_halve_iters
+     }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+@@ -1414,6 +1414,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+ 
+     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
+     const auto should_halve_iters = [&] {
++        // Maxwell: 1 warp per 4 rows leaves most warp slots empty when there are few rows, so split each row over 4 warps
++        if (table_id == MMVQ_PARAMETERS_MAXWELL) {
++            static const int max_rows = getenv("M10_WIDE_ROWS") ? atoi(getenv("M10_WIDE_ROWS")) : 0;
++            return !has_ids && nrows_x*nchannels_dst <= max_rows && blocks_per_row_x >= 4*blocks_per_iter_1warp*4;
++        }
+         if (table_id != MMVQ_PARAMETERS_GB10) {
+             return false;
+         }
+@@ -1455,7 +1460,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
+                 // Types the table does not promote would compile a second, identical kernel.
+                 constexpr bool c_promoted =
+                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
+-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
++                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false) ||
++                    type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; // Maxwell wide rows
+ 
+                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
+ 
+-- 
+2.98.0
+
