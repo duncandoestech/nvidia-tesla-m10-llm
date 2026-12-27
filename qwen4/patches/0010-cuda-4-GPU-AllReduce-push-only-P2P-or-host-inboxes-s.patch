@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:54:04 -0600
+Subject: [PATCH 10/16] cuda: 4-GPU AllReduce, push only, P2P or host inboxes,
+ scatter for large tensors; same sum order as the butterfly
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 268 +++++++++++++++++++++++++++++---
+ ggml/src/ggml-cuda/ggml-cuda.cu |   2 +-
+ 2 files changed, 249 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index ed9d064..5c9eeba 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -211,6 +211,126 @@ static __global__ void ggml_cuda_ar_kernel(
+     }
+ }
+ 
++static constexpr size_t GGML_CUDA_AR4_CHUNK = 1024 * 1024;
++
++// ---------------------------------------------------------------------------
++// 4 GPUs. Every GPU owns an inbox (peer VRAM with M10_P2P=1, else pinned host memory) with one area per sender.
++// A GPU only writes to the inboxes of the others and only reads its own.
++//   small: each GPU sends its whole vector to the 3 others, everyone adds all 4.
++//   large (scatter): vector i belongs to GPU i % 4. Stage 0 sends every part to its owner, stage 1 sends the sums back:
++//          1.5x instead of 3x the tensor size leaves each GPU.
++// The order (0+2)+(1+3) is the one of the generic butterfly, so the result is bit-identical to it.
++// ---------------------------------------------------------------------------
++static constexpr int GGML_CUDA_AR4_BLOCKS = 8;
++
++static __device__ __forceinline__ void ggml_cuda_ar4_signal(int * const * flags, int stage, int rank, int token) {
++    __threadfence_system();
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        for (int q = 0; q < 4; ++q) {
++            if (q != rank) {
++                ggml_cuda_ar_signal_set(flags[q] + ((stage*4 + rank)*GGML_CUDA_AR4_BLOCKS + blockIdx.x)*16, token);
++            }
++        }
++        __threadfence_system();
++    }
++}
++
++static __device__ __forceinline__ void ggml_cuda_ar4_wait(const int * flags, int stage, int rank, int token, int * timed_out) {
++    if (threadIdx.x == 0) {
++        for (int q = 0; q < 4; ++q) {
++            if (q == rank) {
++                continue;
++            }
++            const int * f = flags + ((stage*4 + q)*GGML_CUDA_AR4_BLOCKS + blockIdx.x)*16;
++            int spins = 0;
++            while (ggml_cuda_ar_signal_get(f) != token) {
++                if (++spins > 50000000) {
++                    *(volatile int *) timed_out = token;
++                    __threadfence_system();
++                    break;
++                }
++            }
++        }
++    }
++    __syncthreads();
++    __threadfence_system();
++}
++
++struct ggml_cuda_ar4_args {
++    char * inbox[4]; // of every GPU, for this slot
++    int  * flags[4];
++    int  * timed_out;
++    int    rank;
++    int    token;
++    bool   scatter;
++};
++
++template <typename T>
++static __global__ void ggml_cuda_ar4_kernel(T * data, const int count, const ggml_cuda_ar4_args args) {
++    constexpr int NE = 16/sizeof(T);
++    const int rank  = args.rank;
++    const int gtid  = blockIdx.x*blockDim.x + threadIdx.x;
++    const int gnt   = gridDim.x*blockDim.x;
++    const int nvec  = count/NE; // the caller only passes multiples of 16 bytes
++    const T * in[4];
++    T * out[4];
++    for (int q = 0; q < 4; ++q) {
++        in[q]  = (const T *) (args.inbox[rank] + q   *GGML_CUDA_AR4_CHUNK);
++        out[q] = (T *)       (args.inbox[q]    + rank*GGML_CUDA_AR4_CHUNK);
++    }
++
++    for (int i = gtid; i < nvec; i += gnt) {
++        __align__(16) T v[NE];
++        ggml_cuda_memcpy_1<16>(v, data + i*NE);
++        for (int q = 0; q < 4; ++q) {
++            if (q != rank && (!args.scatter || i % 4 == q)) {
++                ggml_cuda_memcpy_1<16>(out[q] + i*NE, v);
++            }
++        }
++    }
++    ggml_cuda_ar4_signal(args.flags, 0, rank, args.token);
++    ggml_cuda_ar4_wait(args.flags[rank], 0, rank, args.token, args.timed_out);
++
++    for (int i = gtid; i < nvec; i += gnt) {
++        if (args.scatter && i % 4 != rank) {
++            continue;
++        }
++        __align__(16) T v[4][NE];
++        __align__(16) T sum[NE];
++        for (int q = 0; q < 4; ++q) {
++            ggml_cuda_memcpy_1<16>(v[q], (q == rank ? data : in[q]) + i*NE);
++        }
++#pragma unroll
++        for (int k = 0; k < NE; ++k) {
++            const T a = ggml_cuda_cast<T>(ggml_cuda_cast<float>(v[0][k]) + ggml_cuda_cast<float>(v[2][k]));
++            const T b = ggml_cuda_cast<T>(ggml_cuda_cast<float>(v[1][k]) + ggml_cuda_cast<float>(v[3][k]));
++            sum[k] = ggml_cuda_cast<T>(ggml_cuda_cast<float>(a) + ggml_cuda_cast<float>(b));
++        }
++        ggml_cuda_memcpy_1<16>(data + i*NE, sum);
++        if (args.scatter) {
++            for (int q = 0; q < 4; ++q) {
++                if (q != rank) {
++                    ggml_cuda_memcpy_1<16>(out[q] + i*NE, sum);
++                }
++            }
++        }
++    }
++    if (!args.scatter) {
++        return;
++    }
++    ggml_cuda_ar4_signal(args.flags, 1, rank, args.token);
++    ggml_cuda_ar4_wait(args.flags[rank], 1, rank, args.token, args.timed_out);
++
++    for (int i = gtid; i < nvec; i += gnt) {
++        if (i % 4 != rank) {
++            __align__(16) T v[NE];
++            ggml_cuda_memcpy_1<16>(v, in[i % 4] + i*NE);
++            ggml_cuda_memcpy_1<16>(data + i*NE, v);
++        }
++    }
++}
++
+ // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
+ // (which may be a lower-precision type than T_dst when the BF16 round-trip is
+ // active).  For bit-equivalence between the two GPUs, dst is first rounded
+@@ -316,58 +436,63 @@ struct ggml_cuda_ar_host_mapping {
+ // ---------------------------------------------------------------------------
+ static constexpr int    GGML_CUDA_AR_P2P_PIPELINES = 4;
+ static constexpr size_t GGML_CUDA_AR_P2P_REGION    = 4 * 1024 * 1024; // slots, then arrival ints
+-static constexpr size_t GGML_CUDA_AR_P2P_BYTES     = GGML_CUDA_AR_P2P_PIPELINES * GGML_CUDA_AR_P2P_REGION;
+-static char * ggml_cuda_ar_p2p_inbox[2]      = {};
++static constexpr size_t GGML_CUDA_AR4_REGION       = (GGML_CUDA_AR_POOL_SIZE*4 + 2)*GGML_CUDA_AR4_CHUNK;
++static char * ggml_cuda_ar_p2p_inbox[4]      = {};
++static int    ggml_cuda_ar_p2p_n             = 0; // GPUs with an inbox
+ static bool   ggml_cuda_ar_p2p_used[GGML_CUDA_AR_P2P_PIPELINES] = {};
+ 
+ void ggml_cuda_ar_p2p_early_init(int n_devices) {
+     const char * env = getenv("M10_P2P");
+-    if (env == nullptr || atoi(env) == 0 || n_devices != 2) {
++    if (env == nullptr || atoi(env) == 0 || (n_devices != 2 && n_devices != 4)) {
+         return;
+     }
+-    int can[2] = {};
+-    for (int i = 0; i < 2; ++i) {
++    const size_t bytes = GGML_CUDA_AR_P2P_PIPELINES*(n_devices == 2 ? GGML_CUDA_AR_P2P_REGION : GGML_CUDA_AR4_REGION);
++    bool all = true;
++    for (int i = 0; i < n_devices; ++i) {
+         size_t free, total;
+-        if (cudaDeviceCanAccessPeer(&can[i], i, 1 - i) != cudaSuccess || cudaSetDevice(i) != cudaSuccess ||
+-                cudaMemGetInfo(&free, &total) != cudaSuccess) {
+-            can[i] = 0;
++        for (int k = 0; k < n_devices; ++k) {
++            int can = 0;
++            all = all && (k == i || (cudaDeviceCanAccessPeer(&can, i, k) == cudaSuccess && can));
+         }
++        all = all && cudaSetDevice(i) == cudaSuccess && cudaMemGetInfo(&free, &total) == cudaSuccess;
+     }
+-    if (!can[0] || !can[1]) {
++    if (!all) {
+         GGML_LOG_WARN("%s: the GPUs cannot reach each other, using host memory\n", __func__);
+         return;
+     }
+-    char * box[2] = {};
+-    for (int i = 0; i < 2; ++i) {
++    char * box[4] = {};
++    for (int i = 0; i < n_devices; ++i) {
+         cudaSetDevice(i);
+         CUmemAllocationProp prop = {};
+         prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+         prop.location.id   = i;
+-        CUmemAccessDesc access[2] = {};
+-        for (int k = 0; k < 2; ++k) {
++        CUmemAccessDesc access[4] = {};
++        for (int k = 0; k < n_devices; ++k) {
+             access[k].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+             access[k].location.id   = k;
+             access[k].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+         }
+         CUmemGenericAllocationHandle handle;
+         CUdeviceptr va;
+-        if (cuMemAddressReserve(&va, GGML_CUDA_AR_P2P_BYTES, 0, 0, 0) != CUDA_SUCCESS ||
+-                cuMemCreate(&handle, GGML_CUDA_AR_P2P_BYTES, &prop, 0) != CUDA_SUCCESS ||
+-                cuMemMap(va, GGML_CUDA_AR_P2P_BYTES, 0, handle, 0) != CUDA_SUCCESS ||
+-                cuMemSetAccess(va, GGML_CUDA_AR_P2P_BYTES, access, 2) != CUDA_SUCCESS) {
++        if (cuMemAddressReserve(&va, bytes, 0, 0, 0) != CUDA_SUCCESS ||
++                cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS ||
++                cuMemMap(va, bytes, 0, handle, 0) != CUDA_SUCCESS ||
++                cuMemSetAccess(va, bytes, access, n_devices) != CUDA_SUCCESS) {
+             GGML_LOG_WARN("%s: no peer mapping for GPU %d, using host memory\n", __func__, i);
+             return;
+         }
+         box[i] = (char *) va;
+     }
+-    ggml_cuda_ar_p2p_inbox[0] = box[0];
+-    ggml_cuda_ar_p2p_inbox[1] = box[1];
++    std::copy(box, box + n_devices, ggml_cuda_ar_p2p_inbox);
++    ggml_cuda_ar_p2p_n = n_devices;
+     GGML_LOG_INFO("%s: P2P inboxes ready\n", __func__);
+ }
+ 
+ struct ggml_cuda_ar_pipeline {
+     int p2p = -1; // region of the P2P inboxes, -1: staged through host memory
++    char * inbox4[4] = {}; // 4 GPUs only
++    size_t scatter4  = 0;
+     int * timed_out_host = nullptr;
+     int * timed_out_dev  = nullptr;
+ 
+@@ -480,8 +605,108 @@ static void ggml_cuda_ar_wait_for_compute(
+ // Init / free
+ // ---------------------------------------------------------------------------
+ 
++
++static ggml_cuda_ar_pipeline * ggml_cuda_ar4_pipeline_init(const int * devices) {
++    auto * p = new ggml_cuda_ar_pipeline{};
++    p->n_devices = 4;
++    bool ok = p->arrival.alloc(GGML_CUDA_AR_ARRIVAL_STRIDE) == cudaSuccess;
++    bool in_order = true;
++    for (int i = 0; i < 4 && ok; ++i) {
++        p->devices[i] = devices[i];
++        in_order = in_order && devices[i] == i;
++        ggml_cuda_set_device(devices[i]);
++        for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
++            ok = ok && cudaEventCreateWithFlags(&p->ev_pool[i][s].ker, cudaEventDisableTiming) == cudaSuccess;
++        }
++    }
++    if (ok) {
++        memset(p->arrival.host, 0, GGML_CUDA_AR_ARRIVAL_STRIDE);
++        p->timed_out_host = reinterpret_cast<int *>(p->arrival.host);
++        p->timed_out_dev  = reinterpret_cast<int *>(p->arrival.dev);
++        for (int r = 0; r < GGML_CUDA_AR_P2P_PIPELINES && p->p2p < 0 && in_order && ggml_cuda_ar_p2p_n == 4; ++r) {
++            if (!ggml_cuda_ar_p2p_used[r]) {
++                ggml_cuda_ar_p2p_used[r] = true;
++                p->p2p = r;
++            }
++        }
++        for (int i = 0; i < 4 && ok; ++i) {
++            if (p->p2p >= 0) {
++                p->inbox4[i] = ggml_cuda_ar_p2p_inbox[i] + p->p2p*GGML_CUDA_AR4_REGION;
++            } else {
++                ok = p->host_buf[i].alloc(GGML_CUDA_AR4_REGION) == cudaSuccess;
++                p->inbox4[i] = (char *) p->host_buf[i].dev;
++            }
++            if (ok) {
++                ggml_cuda_set_device(devices[i]);
++                CUDA_CHECK(cudaMemset(p->inbox4[i], 0, GGML_CUDA_AR4_REGION));
++                CUDA_CHECK(cudaDeviceSynchronize());
++            }
++        }
++    }
++    if (!ok) {
++        ggml_cuda_ar_pipeline_free(p);
++        return nullptr;
++    }
++    p->scatter4 = ggml_cuda_ar_env_u64("M10_AR4_SCATTER", 64*1024);
++    GGML_LOG_INFO("%s: 4-GPU AllReduce over %s\n", __func__, p->p2p >= 0 ? "P2P" : "host memory");
++    return p;
++}
++
++static bool ggml_cuda_ar4_allreduce(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, ggml_tensor ** tensors) {
++    const ggml_type type = tensors[0]->type;
++    const size_t nbytes  = ggml_nbytes(tensors[0]);
++    static const bool skip_exchange = getenv("M10_AR_SKIP") != nullptr && atoi(getenv("M10_AR_SKIP")) != 0;
++    if (skip_exchange) {
++        return true;
++    }
++    if (nbytes % 16 != 0) {
++        return false;
++    }
++    for (size_t offset = 0; offset < nbytes; offset += GGML_CUDA_AR4_CHUNK) {
++        const size_t chunk = std::min(GGML_CUDA_AR4_CHUNK, nbytes - offset);
++        const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
++
++        ggml_cuda_ar4_args args = {};
++        for (int q = 0; q < 4; ++q) {
++            args.inbox[q] = p->inbox4[q] + slot*4*GGML_CUDA_AR4_CHUNK;
++            args.flags[q] = reinterpret_cast<int *>(p->inbox4[q] + GGML_CUDA_AR_POOL_SIZE*4*GGML_CUDA_AR4_CHUNK) +
++                slot*2*4*GGML_CUDA_AR4_BLOCKS*16;
++        }
++        args.timed_out = p->timed_out_dev;
++        args.token     = token;
++        args.scatter   = nbytes >= p->scatter4;
++
++        for (int i = 0; i < 4; ++i) {
++            ggml_cuda_set_device(p->devices[i]);
++            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
++            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
++            cudaStream_t stream = cuda_ctx->stream();
++            char * data = static_cast<char *>(tensors[i]->data) + offset;
++            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++                CUDA_CHECK(cudaMemsetAsync(data, 0, chunk, stream));
++            }
++            args.rank = i;
++            const dim3 grid(GGML_CUDA_AR4_BLOCKS), block(256);
++            switch (type) {
++                case GGML_TYPE_F32:  ggml_cuda_ar4_kernel<float>      <<<grid, block, 0, stream>>>((float *)       data, chunk/4, args); break;
++                case GGML_TYPE_F16:  ggml_cuda_ar4_kernel<half>       <<<grid, block, 0, stream>>>((half *)        data, chunk/2, args); break;
++                case GGML_TYPE_BF16: ggml_cuda_ar4_kernel<nv_bfloat16><<<grid, block, 0, stream>>>((nv_bfloat16 *) data, chunk/2, args); break;
++                default: GGML_ABORT("fatal error");
++            }
++            CUDA_CHECK(cudaGetLastError());
++            // every chunk: the ring wraps inside one large tensor
++            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
++        }
++    }
++    return true;
++}
++
+ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
+ 
++    if (n_devices == 4 && getenv("M10_AR") != nullptr) {
++        return ggml_cuda_ar4_pipeline_init(devices);
++    }
++
+     if (n_devices != 2) {
+         GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
+                        "falling back\n", __func__, n_devices);
+@@ -584,7 +809,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+     CUDA_CHECK(cudaDeviceSynchronize());
+     p->timed_out_host = reinterpret_cast<int *>(p->arrival.host + arrival_bytes - GGML_CUDA_AR_ARRIVAL_STRIDE);
+     p->timed_out_dev  = reinterpret_cast<int *>(p->arrival.dev  + arrival_bytes - GGML_CUDA_AR_ARRIVAL_STRIDE);
+-    if (ggml_cuda_ar_p2p_inbox[0] != nullptr && devices[0] == 0 && devices[1] == 1) {
++    if (ggml_cuda_ar_p2p_n == 2 && devices[0] == 0 && devices[1] == 1) {
+         for (int r = 0; r < GGML_CUDA_AR_P2P_PIPELINES && p->p2p < 0; ++r) {
+             if (!ggml_cuda_ar_p2p_used[r]) {
+                 ggml_cuda_ar_p2p_used[r] = true;
+@@ -856,6 +1081,9 @@ bool ggml_cuda_ar_allreduce(
+     GGML_ASSERT(p != nullptr);
+ 
+     const int n = p->n_devices;
++    if (n == 4) {
++        return ggml_cuda_ar4_allreduce(p, backends, tensors);
++    }
+     GGML_ASSERT(n == 2);
+ 
+     const ggml_type input_type = tensors[0]->type;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 853c203..5c5ad00 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1635,7 +1635,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+ 
+     const size_t n_backends = comm_ctx->backends.size();
+-    GGML_ASSERT(n_backends == 2);
++    GGML_ASSERT(n_backends == 2 || n_backends == 4);
+     GGML_ASSERT(tensors[0] != nullptr);
+ 
+     const int64_t   ne   = ggml_nelements(tensors[0]);
+-- 
+2.98.0
+

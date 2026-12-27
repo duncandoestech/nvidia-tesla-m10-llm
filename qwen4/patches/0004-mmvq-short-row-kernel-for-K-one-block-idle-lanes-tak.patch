@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:18:17 -0600
+Subject: [PATCH 04/16] mmvq: short-row kernel for K == one block, idle lanes
+ take other rows. tg64 17.42 -> 19.93 (controls 17.42/17.42)
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 144 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 142 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 776c9b5..280a386 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -772,6 +772,28 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+     return 1;
+ }
+ 
++// Sums t[0..nrows-1] over a 32-thread warp, thread i < nrows gets the sum of row i. Each step halves the rows a thread holds,
++// so it takes nrows - 1 + log2(32/nrows) shuffles, one reduction per row takes 5*nrows.
++template <int nrows>
++static __device__ __forceinline__ float warp_reduce_rows(float * t) {
++    static_assert(nrows > 0 && nrows <= 32 && (nrows & (nrows - 1)) == 0);
++#pragma unroll
++    for (int h = nrows/2; h > 0; h /= 2) {
++        const bool upper = (threadIdx.x & h) != 0;
++#pragma unroll
++        for (int i = 0; i < h; ++i) {
++            const float keep = upper ? t[i + h] : t[i];
++            const float send = upper ? t[i] : t[i + h];
++            t[i] = keep + __shfl_xor_sync(0xFFFFFFFF, send, h, 32);
++        }
++    }
++#pragma unroll
++    for (int h = nrows; h < 32; h *= 2) {
++        t[0] += __shfl_xor_sync(0xFFFFFFFF, t[0], h, 32);
++    }
++    return t[0];
++}
++
+ // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
+ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+@@ -994,6 +1016,21 @@ static __global__ void mul_mat_vec_q(
+ 
+     const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+ 
++    // one warp with several rows: reduce the rows together, after this every thread holds the sum of its own row
++    constexpr bool rows_reduced = table_id == MMVQ_PARAMETERS_MAXWELL && nwarps == 1 && rows_per_cuda_block > 1 && warp_size == 32;
++    if constexpr (rows_reduced) {
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const float sum = warp_reduce_rows<rows_per_cuda_block>(tmp[j]);
++            const float sum_gate = has_fusion && use_gate ? warp_reduce_rows<rows_per_cuda_block>(tmp_gate[j]) : 0.0f;
++#pragma unroll
++            for (int i = 0; i < rows_per_cuda_block; ++i) {
++                tmp[j][i]      = sum;
++                tmp_gate[j][i] = sum_gate;
++            }
++        }
++    }
++
+     // sum up partial sums and write back result, dst_row0 is of the type of dst
+     const auto write_back = [&](auto * dst_row0) {
+         typedef std::remove_pointer_t<decltype(dst_row0)> dst_t;
+@@ -1011,8 +1048,10 @@ static __global__ void mul_mat_vec_q(
+                     }
+                 }
+ 
+-                tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
+-                if constexpr (has_fusion) {
++                if constexpr (!rows_reduced) {
++                    tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
++                }
++                if constexpr (has_fusion && !rows_reduced) {
+                     if (use_gate) {
+                         tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
+                     }
+@@ -1256,6 +1295,78 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ }
+ 
++// One column, rows of a single weight block (K == qk). One block needs only qi/vdr threads of a warp, mul_mat_vec_q leaves the
++// others idle. Here each group of qi/vdr threads takes 4 rows of its own, and every warp of the CUDA block has its own rows.
++template <ggml_type type>
++static constexpr __host__ __device__ int mmvq_short_lanes() {
++    return ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type);
++}
++
++template <ggml_type type, int nwarps>
++__launch_bounds__(nwarps*32, 1)
++static __global__ void mul_mat_vec_q_short(
++        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, float * __restrict__ dst,
++        const uint3 nchannels_y, const uint32_t stride_row_x, const uint3 channel_ratio,
++        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
++        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
++    constexpr int lanes     = mmvq_short_lanes<type>(); // threads per weight block
++    constexpr int nrows     = 4;                        // rows per group of lanes
++    constexpr int ngroups   = nwarps*32/lanes;
++    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
++
++    const int lane = threadIdx.x % lanes;
++    const int row0 = (blockIdx.x*ngroups + threadIdx.x/lanes)*nrows;
++
++    const uint32_t channel_dst = blockIdx.y;
++    const uint32_t sample_dst  = blockIdx.z;
++    uint32_t channel_x;
++    uint32_t channel_y;
++    if (ids) {
++        const int32_t id = ids[channel_dst];
++        if (id < 0) {
++            // a negative id skips the expert, its rows of the result are zero
++            if (lane < nrows) {
++                dst[(int64_t) sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + lane] = 0.0f;
++            }
++            return;
++        }
++        channel_x = id;
++        channel_y = fastmodulo(channel_dst, nchannels_y);
++    } else {
++        channel_x = fastdiv(channel_dst, channel_ratio);
++        channel_y = channel_dst;
++    }
++    const uint32_t sample_x = fastdiv(sample_dst, sample_ratio);
++
++    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_dst*stride_sample_y + channel_y*stride_channel_y;
++    const int kbx = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
++    const int kqs = get_vdr_mmvq(type)*lane;
++
++    float t[nrows];
++#pragma unroll
++    for (int i = 0; i < nrows; ++i) {
++        t[i] = vec_dot_q_cuda(vx, y, kbx + i*stride_row_x, kqs);
++    }
++    // reduce the 4 rows together inside the group of lanes, lane i < 4 ends with row i
++#pragma unroll
++    for (int h = nrows/2; h > 0; h /= 2) {
++        const bool upper = (lane & h) != 0;
++#pragma unroll
++        for (int i = 0; i < h; ++i) {
++            const float keep = upper ? t[i + h] : t[i];
++            const float send = upper ? t[i] : t[i + h];
++            t[i] = keep + __shfl_xor_sync(0xFFFFFFFF, send, h, 32);
++        }
++    }
++#pragma unroll
++    for (int h = nrows; h < lanes; h *= 2) {
++        t[0] += __shfl_xor_sync(0xFFFFFFFF, t[0], h, 32);
++    }
++    if (lane < nrows) {
++        dst[(int64_t) sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + lane] = t[0];
++    }
++}
++
+ template<ggml_type type>
+ static std::pair<dim3, dim3> calc_launch_params(
+         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
+@@ -1380,6 +1491,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
+     const auto should_use_small_k = [&](int c_ncols_dst) {
+         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
++        if (table_id == MMVQ_PARAMETERS_MAXWELL) {
++            return false; // see mul_mat_vec_q_short
++        }
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+ 
+@@ -1456,6 +1570,32 @@ static void mul_mat_vec_q_switch_ncols_dst(
+             // static, else MSVC lambda capture breaks the constexpr uses below
+             static constexpr int c_ncols_dst = 1;
+ 
++            // Maxwell only. M10_SMALLK: warps per CUDA block for rows of one weight block, 0 = off
++            if constexpr (mmvq_short_lanes<type>() >= 4 && mmvq_short_lanes<type>() <= 16) {
++                static const int short_warps = getenv("M10_SMALLK") ? atoi(getenv("M10_SMALLK")) : 0;
++                const bool fused = fusion.gate || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up;
++                if (table_id == MMVQ_PARAMETERS_MAXWELL && short_warps > 0 && blocks_per_row_x == 1 && !fused && type_dst == GGML_TYPE_F32) {
++                    const auto launch_short = [&](auto kernel, const int nwarps) {
++                        const int rows = nwarps*32/mmvq_short_lanes<type>()*4;
++                        if (nrows_x % rows != 0) {
++                            return false;
++                        }
++                        const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(
++                            dim3(nrows_x/rows, nchannels_dst, nsamples_dst), dim3(nwarps*32, 1, 1), 0, stream);
++                        ggml_cuda_kernel_launch(kernel, params, vx, vy, ids, (float *) dst, nchannels_y_fd, stride_row_x, channel_ratio_fd,
++                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
++                            stride_sample_x, stride_sample_y, stride_sample_dst);
++                        return true;
++                    };
++                    const bool launched = short_warps >= 4 ? launch_short(mul_mat_vec_q_short<type, 4>, 4) :
++                                          short_warps >= 2 ? launch_short(mul_mat_vec_q_short<type, 2>, 2) :
++                                                             launch_short(mul_mat_vec_q_short<type, 1>, 1);
++                    if (launched) {
++                        return;
++                    }
++                }
++            }
++
+             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
+             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+                 constexpr bool c_small_k = decltype(small_k_tag)::value;
+-- 
+2.98.0
+

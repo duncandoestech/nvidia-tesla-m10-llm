@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:29:22 -0600
+Subject: [PATCH 12/16] diagnostics: per-GPU node sequence, exchange timing
+ (M10_AR_STAT)
+
+---
+ ggml/src/ggml-cuda/allreduce.cu | 37 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu |  3 ++-
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index bf44565..caf93d7 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -671,10 +671,38 @@ static bool ggml_cuda_ar4_allreduce(ggml_cuda_ar_pipeline * p, ggml_backend_t *
+     }
+     static const bool stat = getenv("M10_PROF") != nullptr;
+     if (stat) {
++        static const bool seq_all = atoi(getenv("M10_PROF")) >= 3;
++        if (seq_all) { fprintf(stderr, "M10_SWAP %zu %s\n", nbytes, tensors[0]->name); }
+         struct ar_stat { std::map<std::string, long> n; ~ar_stat() { for (auto & e : n) { fprintf(stderr, "M10_AR4 %s n=%ld\n", e.first.c_str(), e.second); } } };
+         static ar_stat st;
+         st.n[std::string(ggml_type_name(type)) + " " + std::to_string(nbytes) + " bytes"]++;
+     }
++    // M10_AR_STAT=1 (diagnostic, slows the run): wait for all GPUs before and after each large exchange. skew = first GPU done until last GPU done
++    static const bool timing = getenv("M10_AR_STAT") != nullptr;
++    struct ar_time { long n = 0; double seg = 0, skew = 0, ex = 0, idle[4] = {}; int64_t last = 0;
++        ~ar_time() { if (n) { fprintf(stderr, "M10_ARTIME n=%ld per exchange: work before it %.0f us (to the last GPU), skew %.0f us, exchange %.0f us, mean wait of GPU 0-3: %.0f %.0f %.0f %.0f us\n",
++            n, seg/n, skew/n, ex/n, idle[0]/n, idle[1]/n, idle[2]/n, idle[3]/n); } } };
++    static ar_time at;
++    int64_t t_ready = 0;
++    if (timing && nbytes >= 1024*1024) {
++        int64_t done[4] = {}, first = 0;
++        for (int left = 4; left > 0; ) {
++            for (int i = 0; i < 4; ++i) {
++                if (done[i] == 0) {
++                    ggml_cuda_set_device(p->devices[i]);
++                    if (cudaStreamQuery(static_cast<ggml_backend_cuda_context *>(backends[i]->context)->stream()) == cudaSuccess) {
++                        done[i] = ggml_time_us();
++                        first = first ? first : done[i];
++                        --left;
++                    }
++                }
++            }
++        }
++        t_ready = ggml_time_us();
++        if (at.last) { at.seg += t_ready - at.last; }
++        at.skew += t_ready - first;
++        for (int i = 0; i < 4; ++i) { at.idle[i] += t_ready - done[i]; }
++    }
+     for (size_t offset = 0; offset < nbytes; offset += GGML_CUDA_AR4_CHUNK) {
+         const size_t chunk = std::min(GGML_CUDA_AR4_CHUNK, nbytes - offset);
+         const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+@@ -711,6 +739,15 @@ static bool ggml_cuda_ar4_allreduce(ggml_cuda_ar_pipeline * p, ggml_backend_t *
+             CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+         }
+     }
++    if (t_ready) {
++        for (int i = 0; i < 4; ++i) {
++            ggml_cuda_set_device(p->devices[i]);
++            CUDA_CHECK(cudaStreamSynchronize(static_cast<ggml_backend_cuda_context *>(backends[i]->context)->stream()));
++        }
++        at.last = ggml_time_us();
++        at.ex += at.last - t_ready;
++        at.n++;
++    }
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2adeafa..493de01 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2681,7 +2681,8 @@ struct m10_prof {
+         auto & e = t[dev][k]; e.first += us; e.second++;
+         // M10_PROF=2: also print device 0's raw node sequence (gap = host time since the previous node ended)
+         static const bool seq = atoi(getenv("M10_PROF") ? getenv("M10_PROF") : "0") >= 2;
+-        if (seq && dev == 0) { static int64_t last = 0; const int64_t now = ggml_time_us(); fprintf(stderr, "M10_SEQ %7.0f us gap %6.0f  %s | %s\n", us, (double)(now - last) - us, k.c_str(), n->name); last = now; }
++        static const bool seq_all = atoi(getenv("M10_PROF") ? getenv("M10_PROF") : "0") >= 3; // 3: all devices
++        if (seq_all) { fprintf(stderr, "M10_SEQ%d %.0f %s | %s\n", dev, us, k.c_str(), n->name); } else if (seq && dev == 0) { static int64_t last = 0; const int64_t now = ggml_time_us(); fprintf(stderr, "M10_SEQ %7.0f us gap %6.0f  %s | %s\n", us, (double)(now - last) - us, k.c_str(), n->name); last = now; }
+     }
+     ~m10_prof() {
+         for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-- 
+2.98.0
+
