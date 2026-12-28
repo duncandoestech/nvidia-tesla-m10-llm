@@ -1,0 +1,453 @@
+From 3ec2a34082af53c66c0fe3dd7711d9156038c918 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:17:22 -0600
+Subject: [PATCH 08/13] Maxwell: Q4_K/Q5_K/Q6_K matrices reordered in place at
+ load, 32 rows side by side in 16 byte pieces, so decode reads consecutive
+ memory (M10_PACK=0: off). Dory 2.0 mixB tg64 16.5 -> 19.1, same VRAM, KLD
+ unchanged
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu   |   9 ++
+ ggml/src/ggml-cuda/mm.cu          |   7 +
+ ggml/src/ggml-cuda/mmv-packed.cu  | 250 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmv-packed.cuh |  13 ++
+ ggml/src/ggml-cuda/mmvq.cu        |   2 +
+ src/models/dory2.cpp              |  61 +++++++-
+ src/models/models.h               |   1 +
+ 7 files changed, 342 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-cuda/mmv-packed.cu
+ create mode 100644 ggml/src/ggml-cuda/mmv-packed.cuh
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e607d3d11..b5fcae9e7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4352,7 +4352,16 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+     GGML_UNUSED(reg);
+ }
+ 
++// GPUs that read Q4_K/Q5_K/Q6_K weights faster from the reordered layout of mmv-packed.cu
++static bool ggml_backend_cuda_dev_wants_packed(ggml_backend_dev_t dev) {
++    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    return ggml_cuda_info().devices[ctx->device].cc < GGML_CUDA_CC_PASCAL;
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_cuda_dev_wants_packed") == 0) {
++        return (void *) ggml_backend_cuda_dev_wants_packed;
++    }
+     GGML_UNUSED(reg);
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index f1c3ef85a..4bff36481 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1,3 +1,4 @@
++#include "mmv-packed.cuh"
+ #include "mmv-sparse.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+@@ -363,6 +364,7 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
+ 
+ // returns true if the GEMM applied the weight scale of dst
+ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_ASSERT(!ggml_cuda_is_packed(src0));
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     const ggml_prec prec = ggml_prec_get_acc(dst);
+     ggml_type compute_type = src0->type;
+@@ -474,6 +476,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    if (ggml_cuda_is_packed(src0)) {
++        ggml_cuda_mul_mat_packed(ctx, src0, src1, dst);
++        return false;
++    }
++
+     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+         (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+diff --git a/ggml/src/ggml-cuda/mmv-packed.cu b/ggml/src/ggml-cuda/mmv-packed.cu
+new file mode 100644
+index 000000000..da59b5159
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmv-packed.cu
+@@ -0,0 +1,250 @@
++#include "mmv-packed.cuh"
++#include "common-math.cuh"
++#include "quantize.cuh"
++#include "fusion.cuh"
++
++// Weights in tiles of 32 rows: the 16 byte pieces of the blocks of 32 rows lie side by side, so one 16 byte load per lane is one consecutive
++// read of 512 bytes. Same bits and size as the plain layout. Q6_K keeps its 32 scales d at the end of the tile's super-block.
++constexpr int mmv_packed_rows = 32;
++
++template <int bits> struct mmv_packed_traits; // Q4_K: 4, Q5_K: 5, Q6_K: 6
++template <> struct mmv_packed_traits<4> { static constexpr int pieces =  9, stride = 32*144; };
++template <> struct mmv_packed_traits<5> { static constexpr int pieces = 11, stride = 32*176; };
++template <> struct mmv_packed_traits<6> { static constexpr int pieces = 13, stride = 32*210; };
++
++static __device__ __forceinline__ int mmv_packed_dot(int s, const uint4 & a, const uint4 & x) {
++    s = ggml_cuda_dp4a(a.x, x.x, s);
++    s = ggml_cuda_dp4a(a.y, x.y, s);
++    s = ggml_cuda_dp4a(a.z, x.z, s);
++    s = ggml_cuda_dp4a(a.w, x.w, s);
++    return s;
++}
++
++static __device__ __forceinline__ uint4 mmv_packed_and(const uint4 & a, const int shift, const uint32_t mask) {
++    return make_uint4((a.x >> shift) & mask, (a.y >> shift) & mask, (a.z >> shift) & mask, (a.w >> shift) & mask);
++}
++static __device__ __forceinline__ uint4 mmv_packed_or(const uint4 & a, const uint4 & b) {
++    return make_uint4(a.x | b.x, a.y | b.y, a.z | b.z, a.w | b.w);
++}
++// bit (or 2 bits) i of the high part -> bits 4..
++static __device__ __forceinline__ uint4 mmv_packed_high(const uint4 & a, const int i, const uint32_t mask) {
++    return i <= 4 ? make_uint4((a.x << (4 - i)) & mask, (a.y << (4 - i)) & mask, (a.z << (4 - i)) & mask, (a.w << (4 - i)) & mask)
++                  : make_uint4((a.x >> (i - 4)) & mask, (a.y >> (i - 4)) & mask, (a.z >> (i - 4)) & mask, (a.w >> (i - 4)) & mask);
++}
++
++// 6 bit scales and mins of Q4_K/Q5_K, 4 per word
++static __device__ __forceinline__ void mmv_packed_scales(const uint4 & h, uint32_t (&sc)[2], uint32_t (&mn)[2]) {
++    sc[0] = h.y & 0x3F3F3F3Fu;
++    mn[0] = h.z & 0x3F3F3F3Fu;
++    sc[1] = (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
++    mn[1] = ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
++}
++
++template <int bits, int max_ne0>
++static __global__ void mmv_packed_kernel(const char * __restrict__ w, const block_q8_1 * __restrict__ x, const int stride_x,
++        float * __restrict__ y, const int64_t stride_y, const int ne00) {
++    using traits = mmv_packed_traits<bits>;
++    __shared__ uint4 xq[max_ne0/16];
++    __shared__ float xd[max_ne0/32];
++    __shared__ float xs[max_ne0/32]; // d*sum
++    const int lane = threadIdx.x % 32;
++    const int nw   = blockDim.x/32;
++    const int tile = blockIdx.x*nw + threadIdx.x/32;
++    x += (int64_t) blockIdx.y*stride_x;
++
++    for (int b = threadIdx.x/8; b < ne00/32; b += blockDim.x/8) {
++        const int v = ((const int *) x[b].qs)[threadIdx.x % 8];
++        ((int *) xq)[b*8 + threadIdx.x % 8] = v;
++        int sum = ggml_cuda_dp4a(0x01010101, v, 0);
++        // the sum over the 8 lanes of a block
++        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 1);
++        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 2);
++        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 4);
++        if (threadIdx.x % 8 == 0) {
++            const float d = __low2float(x[b].ds);
++            xd[b] = d;
++            xs[b] = d*(float) sum;
++        }
++    }
++    __syncthreads();
++
++    const char * p = w + (int64_t) tile*(ne00/256)*traits::stride;
++    float acc = 0.0f;
++    for (int sb = 0; sb < ne00/256; ++sb, p += traits::stride) {
++        const uint4 * q = (const uint4 *) p + lane;
++        const uint4 * u = xq + sb*16;
++        const float * d8 = xd + sb*8;
++        const float * s8 = xs + sb*8;
++        if constexpr (bits <= 5) {
++            const uint4  h  = q[0];
++            const float2 dm = __half22float2(*(const __half2 *) &h.x);
++            uint32_t sc[2], mn[2];
++            mmv_packed_scales(h, sc, mn);
++            uint4 hi[2];
++            if constexpr (bits == 5) {
++                hi[0] = q[1*32];
++                hi[1] = q[2*32];
++            }
++            constexpr int first = bits == 5 ? 3 : 1;
++            float sd = 0.0f, sm = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) { // 64 weights: 32 in the low and 32 in the high nibbles
++                const uint4 v0 = q[(first + 2*k + 0)*32];
++                const uint4 v1 = q[(first + 2*k + 1)*32];
++#pragma unroll
++                for (int n = 0; n < 2; ++n) {
++                    const int g = 2*k + n;
++                    uint4 a = mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu);
++                    uint4 b = mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu);
++                    if constexpr (bits == 5) {
++                        a = mmv_packed_or(a, mmv_packed_high(hi[0], g, 0x10101010u));
++                        b = mmv_packed_or(b, mmv_packed_high(hi[1], g, 0x10101010u));
++                    }
++                    const int dot = mmv_packed_dot(mmv_packed_dot(0, a, u[2*g + 0]), b, u[2*g + 1]);
++                    const int shift = 8*(g % 4);
++                    sd += d8[g]*(float) (dot*(int) ((sc[g/4] >> shift) & 0xFF));
++                    sm += s8[g]*(float) ((mn[g/4] >> shift) & 0xFF);
++                }
++            }
++            acc += dm.x*sd - dm.y*sm;
++        } else {
++            const uint4 sc = q[12*32]; // 16 int8 scales
++            const float d  = __half2float(((const __half *) (p + 13*512))[lane]);
++            float sd = 0.0f;
++#pragma unroll
++            for (int half = 0; half < 2; ++half) { // 128 weights
++                const uint4 h0 = q[(8 + 2*half + 0)*32];
++                const uint4 h1 = q[(8 + 2*half + 1)*32];
++                const uint32_t s0 = half ? sc.z : sc.x;
++                const uint32_t s1 = half ? sc.w : sc.y;
++#pragma unroll
++                for (int k = 0; k < 2; ++k) {
++                    const uint4 v0 = q[(4*half + 2*k + 0)*32];
++                    const uint4 v1 = q[(4*half + 2*k + 1)*32];
++#pragma unroll
++                    for (int n = 0; n < 2; ++n) {
++                        // ql: the nibbles n of the bytes 0..63 of a half, qh: 2 bits per weight at 2*j
++                        const int j = 2*n + k; // 32 weights
++                        const int g = 4*half + j;
++                        const uint4 a = mmv_packed_or(mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h0, 2*j, 0x30303030u));
++                        const uint4 b = mmv_packed_or(mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h1, 2*j, 0x30303030u));
++                        const uint4 minus32 = make_uint4(0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u);
++                        const uint4 ua = u[2*g + 0], ub = u[2*g + 1];
++                        const int da = mmv_packed_dot(mmv_packed_dot(0, a, ua), minus32, ua);
++                        const int db = mmv_packed_dot(mmv_packed_dot(0, b, ub), minus32, ub);
++                        const uint32_t s = j < 2 ? s0 : s1;
++                        const int sh = 16*(j % 2);
++                        sd += d8[g]*(float) (da*(int) (int8_t) (s >> sh) + db*(int) (int8_t) (s >> (sh + 8)));
++                    }
++                }
++            }
++            acc += d*sd;
++        }
++    }
++    y[blockIdx.y*stride_y + tile*32 + lane] = acc;
++}
++
++// -> F32, column-major: weight (row, col) at y[col*ne01 + row]. One block per tile and super-block, one warp per 32 weights of the rows.
++template <int bits>
++static __global__ void mmv_packed_unpack_kernel(const char * __restrict__ w, float * __restrict__ y, const int ne00, const int64_t ne01) {
++    using traits = mmv_packed_traits<bits>;
++    const int lane = threadIdx.x % 32;
++    const int g    = threadIdx.x / 32; // weights 32*g ..
++    const char  * p = w + ((int64_t) blockIdx.y*(ne00/256) + blockIdx.x)*traits::stride;
++    const uint4 * q = (const uint4 *) p + lane;
++    y += (int64_t) (blockIdx.x*256 + g*32)*ne01 + blockIdx.y*32 + lane;
++
++    if constexpr (bits <= 5) {
++        const uint4  h  = q[0];
++        const float2 dm = __half22float2(*(const __half2 *) &h.x);
++        uint32_t sc[2], mn[2];
++        mmv_packed_scales(h, sc, mn);
++        const float s = dm.x*(float) ((sc[g/4] >> 8*(g % 4)) & 0xFF);
++        const float m = dm.y*(float) ((mn[g/4] >> 8*(g % 4)) & 0xFF);
++        for (int i = 0; i < 2; ++i) {
++            uint4 v = mmv_packed_and(q[((bits == 5 ? 3 : 1) + 2*(g/2) + i)*32], 4*(g % 2), 0x0F0F0F0Fu);
++            if constexpr (bits == 5) {
++                v = mmv_packed_or(v, mmv_packed_high(q[(1 + i)*32], g, 0x10101010u));
++            }
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                const uint32_t t = k == 0 ? v.x : k == 1 ? v.y : k == 2 ? v.z : v.w;
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    y[(16*i + 4*k + c)*ne01] = s*(float) ((t >> 8*c) & 0xFF) - m;
++                }
++            }
++        }
++    } else {
++        const int half = g/4, j = g % 4, n = j/2, k = j % 2;
++        const uint4 sc = q[12*32];
++        const uint32_t sw = half ? (j < 2 ? sc.z : sc.w) : (j < 2 ? sc.x : sc.y);
++        const float d = __half2float(((const __half *) (p + 13*512))[lane]);
++        for (int i = 0; i < 2; ++i) {
++            const uint4 v = mmv_packed_or(mmv_packed_and(q[(4*half + 2*k + i)*32], 4*n, 0x0F0F0F0Fu), mmv_packed_high(q[(8 + 2*half + i)*32], 2*j, 0x30303030u));
++            const float s = d*(float) (int8_t) (sw >> (16*(j % 2) + 8*i));
++#pragma unroll
++            for (int kk = 0; kk < 4; ++kk) {
++                const uint32_t t = kk == 0 ? v.x : kk == 1 ? v.y : kk == 2 ? v.z : v.w;
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    y[(16*i + 4*kk + c)*ne01] = s*(float) ((int) ((t >> 8*c) & 0xFF) - 32);
++                }
++            }
++        }
++    }
++}
++
++template <int bits>
++static void mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int64_t ne00 = src0->ne[0];
++    const int64_t ne01 = src0->ne[1];
++    const int64_t ne11 = src1->ne[1];
++    const char * w = (const char *) src0->data;
++    cudaStream_t stream = ctx.stream();
++
++    if (ne11 <= 8) {
++        const block_q8_1 * x = (const block_q8_1 *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
++        ggml_cuda_pool_alloc<char> x_alloc(ctx.pool());
++        if (x == nullptr) {
++            x_alloc.alloc(ne11*ne00/QK8_1*sizeof(block_q8_1));
++            const size_t ts = ggml_type_size(src1->type);
++            quantize_row_q8_1_cuda(src1->data, src1->type, x_alloc.get(), ne00, src1->nb[1]/ts, src1->nb[2]/ts, src1->nb[3]/ts, ne00, ne11, 1, 1, stream);
++            x = (const block_q8_1 *) x_alloc.get();
++        }
++        // the more tiles share a copy of the input the better, but a small matrix needs a block for every SM
++        const int tiles = ne01/mmv_packed_rows;
++        const int warps = tiles % 8 == 0 && tiles >= 256 ? 8 : tiles % 4 == 0 ? 4 : 1;
++        const dim3 grid(tiles/warps, ne11);
++        const auto kernel = ne00 <= 3072 ? mmv_packed_kernel<bits, 3072> : mmv_packed_kernel<bits, 12288>;
++        kernel<<<grid, 32*warps, 0, stream>>>(w, x, ne00/QK8_1, (float *) dst->data, dst->nb[1]/sizeof(float), ne00);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++
++    // panels of rows, column-major: long columns are slow to write
++    const int64_t panel = std::min<int64_t>(ne01, 3072);
++    ggml_cuda_pool_alloc<float> a(ctx.pool(), panel*ne00);
++    const float one  = 1.0f;
++    const float zero = 0.0f;
++    for (int64_t i0 = 0; i0 < ne01; i0 += panel) {
++        const int64_t n = std::min(panel, ne01 - i0);
++        const dim3 grid(ne00/256, n/mmv_packed_rows);
++        mmv_packed_unpack_kernel<bits><<<grid, 256, 0, stream>>>(w + i0/mmv_packed_rows*(ne00/256)*mmv_packed_traits<bits>::stride, a.get(), ne00, n);
++        CUDA_CHECK(cudaGetLastError());
++        CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, n, ne11, ne00, &one, a.get(), n,
++            (const float *) src1->data, src1->nb[1]/sizeof(float), &zero, (float *) dst->data + i0, dst->nb[1]/sizeof(float)));
++    }
++}
++
++void ggml_cuda_mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_ASSERT(src0->ne[0] % 256 == 0 && src0->ne[0] <= 12288 && src0->ne[1] % mmv_packed_rows == 0 && ggml_nrows(src0) == src0->ne[1]);
++    GGML_ASSERT(ggml_nrows(src1) == src1->ne[1] && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && ggml_get_src_scale(dst, 0) == nullptr);
++    switch (src0->type) {
++        case GGML_TYPE_Q4_K: mul_mat_packed<4>(ctx, src0, src1, dst); break;
++        case GGML_TYPE_Q5_K: mul_mat_packed<5>(ctx, src0, src1, dst); break;
++        case GGML_TYPE_Q6_K: mul_mat_packed<6>(ctx, src0, src1, dst); break;
++        default: GGML_ABORT("fatal error");
++    }
++}
+diff --git a/ggml/src/ggml-cuda/mmv-packed.cuh b/ggml/src/ggml-cuda/mmv-packed.cuh
+new file mode 100644
+index 000000000..31df7c16f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmv-packed.cuh
+@@ -0,0 +1,13 @@
++#pragma once
++#include "common-context.cuh"
++
++// Q4_K/Q5_K/Q6_K matrices whose blocks were reordered at load time for GPUs without fp16 math and dp4a (see mmv-packed.cu for the layout).
++// The mark is in the op params of the weight tensor, only MUL_MAT can read such a tensor.
++constexpr int     ggml_cuda_packed_param = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 2;
++constexpr int32_t ggml_cuda_packed_mark  = 0x33324B50;
++
++static inline bool ggml_cuda_is_packed(const ggml_tensor * t) {
++    return t->op == GGML_OP_NONE && t->op_params[ggml_cuda_packed_param] == ggml_cuda_packed_mark;
++}
++
++void ggml_cuda_mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5fb77c8ee..65e50ce1b 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,3 +1,4 @@
++#include "mmv-packed.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -1946,6 +1947,7 @@ void ggml_cuda_mul_mat_vec_q(
+     int64_t m10_t0 = 0, m10_t1 = 0;
+     if (m10_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); m10_t0 = ggml_time_us(); }
+ 
++    GGML_ASSERT(!ggml_cuda_is_packed(src0));
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 400ac9e7b..2d49856ec 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -160,11 +160,70 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+ }
+ 
+ ggml_tensor * llama_model_dory2::get_ffn_t(const ggml_tensor * w) const {
+-    std::call_once(ffn_t_once, [&]() { build_ffn_t(); });
++    std::call_once(ffn_t_once, [&]() { build_ffn_t(); pack_weights(); });
+     const auto it = ffn_t.find(w);
+     return it == ffn_t.end() ? nullptr : it->second;
+ }
+ 
++// Reorder the blocks of the K-quant matrices in place, layout: ggml-cuda/mmv-packed.cu. M10_PACK=0: off
++void llama_model_dory2::pack_weights() const {
++    const char * env = getenv("M10_PACK");
++    if ((env && atoi(env) == 0) || no_alloc()) {
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++    size_t total = 0;
++    std::vector<uint8_t> src, out;
++    for (const auto & it : tensors_by_name) {
++        ggml_tensor * w = it.second;
++        const int64_t n_in  = w->ne[0];
++        const int64_t n_out = w->ne[1];
++        int32_t & mark = w->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t) - 2];
++        if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_Q6_K) || w == tok_embd || !w->buffer || w->view_src || mark != 0 ||
++                n_in % 256 != 0 || n_in > 12288 || n_out % 32 != 0 || ggml_nrows(w) != n_out) {
++            continue;
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        const auto wants = reg ? (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dev_wants_packed") : nullptr;
++        if (!wants || !wants(dev)) {
++            continue;
++        }
++        const size_t  block  = ggml_type_size(w->type);
++        const size_t  pieces = block/16;
++        const int64_t nb     = n_in/256;
++        src.resize(ggml_nbytes(w));
++        out.resize(src.size());
++        ggml_backend_tensor_get(w, src.data(), 0, src.size());
++        std::atomic<int64_t> next { 0 };
++        const auto work = [&]() {
++            for (int64_t t; (t = next.fetch_add(1)) < n_out/32; ) {
++                for (int64_t b = 0; b < nb; ++b) {
++                    uint8_t * o = out.data() + (t*nb + b)*32*block;
++                    for (int64_t i = 0; i < 32; ++i) {
++                        const uint8_t * s = src.data() + ((32*t + i)*nb + b)*block;
++                        for (size_t k = 0; k < pieces; ++k) {
++                            memcpy(o + k*512 + i*16, s + k*16, 16);
++                        }
++                        if (block % 16 != 0) { // Q6_K: the scale
++                            memcpy(o + pieces*512 + i*2, s + pieces*16, 2);
++                        }
++                    }
++                }
++            }
++        };
++        std::vector<std::thread> threads;
++        for (unsigned i = 0; i < std::max(1u, std::min(8u, std::thread::hardware_concurrency())); ++i) { threads.emplace_back(work); }
++        for (auto & th : threads) { th.join(); }
++        ggml_backend_tensor_set(w, out.data(), 0, out.size());
++        mark = 0x33324B50;
++        total += out.size();
++    }
++    if (total) {
++        LLAMA_LOG_INFO("%s: reordered %.0f MiB of weights in %.1f s\n", __func__, total/1048576.0, (ggml_time_us() - t0)/1e6);
++    }
++}
++
+ void llama_model_dory2::build_ffn_t() const {
+     const char * env = getenv("M10_SPARSE_FFN");
+     if ((env && atoi(env) == 0) || no_alloc()) {
+diff --git a/src/models/models.h b/src/models/models.h
+index 851e1e29c..370839d73 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -206,6 +206,7 @@ struct llama_model_dory2 : public llama_model_base {
+     mutable std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> ffn_t_bufs;
+     ggml_tensor * get_ffn_t(const ggml_tensor * w) const;
+     void build_ffn_t() const;
++    void pack_weights() const;
+     ~llama_model_dory2() override {
+         for (auto & b : ffn_t_bufs) { ggml_backend_buffer_free(b.second); ggml_free(b.first); }
+     }
+-- 
+2.98.0
+

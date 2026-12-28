@@ -1,0 +1,175 @@
+From 4e6b3c446c1ab4a851df7ab8decdb751abf74b17 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:38:15 -0600
+Subject: [PATCH 04/13] Maxwell: state + conv + silu step for long batches (no
+ transposed CONCAT); GDN skips the outputs nobody reads. Dory 2.0 pp2048 ub
+ 2048: 104.5
+
+---
+ ggml/src/ggml-cuda/fusion.cu          |  5 +++-
+ ggml/src/ggml-cuda/gated_delta_net.cu | 35 ++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 12 +++++++++
+ ggml/src/ggml-cuda/ssm-conv.cu        |  2 +-
+ src/models/dory2.cpp                  |  3 +++
+ tests/test-backend-ops.cpp            |  4 +++
+ 6 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 86c42f3a5..8c363a29d 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1598,7 +1598,10 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
+         }
+     }
+     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
+-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
++    // Maxwell: for long batches too, the CONCAT with the transposed x alone takes 5 ms for 11264x512 and 36 ms for 11264x1024 on a Tesla M10
++    static const bool long_batch = getenv("M10_CONV_LONG") == nullptr || atoi(getenv("M10_CONV_LONG")) != 0;
++    const int64_t n_t_max = long_batch && ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_PASCAL ? 8192 : 32;
++    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > n_t_max || cat->ne[3] != 1 ||
+         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
+         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
+         return 0;
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index a56772acf..2bf68fb55 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -12,6 +12,7 @@ constexpr int gdn_cols_per_warp = 4;
+ 
+ // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+ struct gdn_replay_args {
++    int             q_every = 1; // only the outputs of the tokens t with (t + 1) % q_every == 0 are used, the others are not computed
+     const float *   pk;    // [S_k, H_k, n_pend, n_seqs]
+     const float *   pv;    // [S_v, H, n_pend, n_seqs]
+     const float *   pgb;   // [g0, H, 2*n_pend, n_seqs], gates then betas
+@@ -160,6 +161,7 @@ gated_delta_net_cuda(const T *     q,
+         }
+     }
+ 
++    [[maybe_unused]] int q_count = 0;
+     for (int t = 0; t < n_tokens; t++) {
+         const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+         const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+@@ -178,7 +180,12 @@ gated_delta_net_cuda(const T *     q,
+         for (int r = 0; r < rows_per_lane; r++) {
+             const int i = r * lanes_per_col + lane_in_col;
+             k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
+-            q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
++        }
++        if (KDA || replay || prologue || q_count + 1 == rep.q_every) {
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                q_reg[r] = ggml_cuda_cast<float>(q_t[r * lanes_per_col + lane_in_col]);
++            }
+         }
+ 
+         [[maybe_unused]] float g_log = 0.0f;
+@@ -225,6 +232,30 @@ gated_delta_net_cuda(const T *     q,
+             }
+         }
+ 
++        if constexpr (!KDA && !replay && !prologue) {
++            if (++q_count != rep.q_every) {
++                // the state update below without the attention output
++                const float g_val = expf(g_log);
++                float kv_shard = 0.0f;
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r++) {
++                    kv_shard += s_shard[r] * k_reg[r];
++                }
++                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
++                const float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r++) {
++                    s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
++                }
++                attn_data += S_v * H;
++                if constexpr (!keep_rs_t) {
++                    continue;
++                }
++            } else {
++                q_count = 0;
++            }
++        }
++
+         if constexpr (!KDA) {
+             const float g_val = expf(g_log);
+ 
+@@ -546,6 +577,8 @@ static void ggml_cuda_op_gated_delta_net_t(
+     const ggml_tensor * src_pend  = dst->src[6];
+ 
+     gdn_replay_args rep = {};
++    static const bool use_every = getenv("M10_GDN_EVERY") == nullptr || atoi(getenv("M10_GDN_EVERY")) != 0;
++    rep.q_every = use_every ? std::max(1, ggml_get_op_params_i32(dst, 3)) : 1;
+     if (src_pend) {
+         const ggml_tensor * src_pv  = dst->src[7];
+         const ggml_tensor * src_pgb = dst->src[8];
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7c40245f7..e607d3d11 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2672,7 +2672,19 @@ struct m10_prof {
+     bool on = getenv("M10_PROF") != nullptr;
+     std::map<std::string, std::pair<double, long>> t[GGML_CUDA_MAX_DEVICES];
+     std::map<std::string, double> skip;
++    // M10_SPARSITY=1 (with M10_PROF): the share of zeros in the input of the 12288 wide MUL_MATs
++    long nz = 0, nv = 0;
++    void sparsity(const ggml_tensor * n) {
++        static const bool want = getenv("M10_SPARSITY") != nullptr;
++        if (!want || n->op != GGML_OP_MUL_MAT || n->src[0]->ne[0] != 12288 || !ggml_is_contiguous(n->src[1])) { return; }
++        std::vector<float> v(ggml_nelements(n->src[1]));
++        CUDA_CHECK(cudaMemcpy(v.data(), n->src[1]->data, v.size()*sizeof(float), cudaMemcpyDeviceToHost));
++        long z = 0; for (float x : v) { z += x == 0.0f; }
++        nz += z; nv += v.size();
++        fprintf(stderr, "M10_SPARSITY %s zeros %.4f total %.4f\n", n->src[0]->name, (double) z/v.size(), (double) nz/nv);
++    }
+     void add(int dev, const ggml_tensor * n, double us, int skipped) {
++        sparsity(n);
+         std::string k = ggml_op_name(n->op);
+         if (skipped) { k = "[fused+" + std::to_string(skipped) + "] " + k; }
+         if (n->op == GGML_OP_UNARY) { k += std::string(".") + ggml_unary_op_name(ggml_get_unary_op(n)); }
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index ce69a25c9..5b2fb8df0 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -202,7 +202,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
+ 
+     const int threads = 128;
+ 
+-    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
++    GGML_ASSERT(nc == 4 && nr % threads == 0);
+     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
+     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
+     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 2b394e7eb..12bc2d04c 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -404,6 +404,9 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
+     auto * state = ggml_reshape_4d(ctx0, build_rs(inp, state_all, hparams.n_embd_s(), ns), sk, sv, hv, ns);
+     auto result = build_delta_net(q, k, v, g, b, state);
+     auto * out = result.first;
++    // only the output of the last Householder step of a token is read, a backend can skip the others
++    GGML_ASSERT(out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET);
++    out->view_src->op_params[3] = m;
+     state = result.second;
+     out = ggml_view_4d(ctx0, out, sv, hv, nt, ns, out->nb[1], m*out->nb[2], out->nb[3], (m - 1)*out->nb[2]);
+     const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 98a868fe2..3d63c71d2 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17359,6 +17359,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
+     test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
++    for (int64_t n_t : {1, 2, 33, 100, 512, 1024}) {
++        test_cases.emplace_back(new test_ssm_conv_state(11264, n_t, 1, false, false));
++        test_cases.emplace_back(new test_ssm_conv_state(256, n_t, 3, false, false));
++    }
+     test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
+     for (int64_t Ts : { 1, 2, 8, 32, 40 }) {
+         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
+-- 
+2.98.0
+

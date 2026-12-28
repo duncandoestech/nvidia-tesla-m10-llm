@@ -1,0 +1,176 @@
+From 4af49afd226f709f751ad519fc0b11c57332677a Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:35:03 -0600
+Subject: [PATCH 09/13] Maxwell: attention for 3 Q heads per K/V head and few
+ queries reads mask, K and V together, constant row stride, rare rescaling.
+ 20K q8_0 cache: 1970 -> 1390 us per call; Dory 2.0 mixB decode after 19K 14.6
+ -> 15.6
+
+---
+ ggml/src/ggml-cuda/fattn-gemm.cu | 101 +++++++++++++++----------------
+ 1 file changed, 48 insertions(+), 53 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-gemm.cu b/ggml/src/ggml-cuda/fattn-gemm.cu
+index ea743937d..33d8d56ff 100644
+--- a/ggml/src/ggml-cuda/fattn-gemm.cu
++++ b/ggml/src/ggml-cuda/fattn-gemm.cu
+@@ -102,8 +102,7 @@ static __global__ void fattn_gemm_merge(
+ 
+ // Few queries with 3 Q heads per K/V head: the tile and vec kernels have no GQA 3 variant and read K and V once per Q head. Here one block takes
+ // a segment of the K/V rows for one K/V head and one query and serves all 3 Q heads, a second kernel merges the segments.
+-constexpr int fattn_g3_warps   = 8;
+-constexpr int fattn_g3_segment = 512; // rows per block
++constexpr int fattn_g3_warps = 4;
+ constexpr int fattn_g3_G       = 3;
+ constexpr int fattn_g3_D       = 128;
+ 
+@@ -128,19 +127,17 @@ static __device__ __forceinline__ void fattn_g3_load(const char * row, const int
+     }
+ }
+ 
+-// part: [D*G + 2*G] values per (segment, K/V head, query): the sums of V, then max and sum per Q head
+-template <bool q8>
++// part: [D*G + 2*G] values per (query, K/V head, warp): the sums of V, then reference and sum per Q head.
++// The time goes into waiting for the memory and address arithmetic (GM107 has no 64 bit multiplication), so the mask, K and V are read together
++// and row_stride is the distance of the rows if it is known at compile time, or 0.
++template <bool q8, int row_stride>
+ static __global__ void __launch_bounds__(32*fattn_g3_warps) fattn_g3_segment_kernel(
+         const char * __restrict__ K, const size_t nbk1, const size_t nbk2, const char * __restrict__ V, const size_t nbv1, const size_t nbv2,
+         const char * __restrict__ Q, const size_t nbq1, const size_t nbq2, const char * __restrict__ mask, const size_t nbm1,
+-        float * __restrict__ part, const int n_kv, const int n_seg, const int n_head_kv, const float scale) {
++        float * __restrict__ part, const int n_kv, const int segment, const int n_part, const int n_head_kv, const float scale) {
+     constexpr int G = fattn_g3_G;
+-    __shared__ float sh_v[fattn_g3_warps][G][fattn_g3_D];
+-    __shared__ float sh_m[fattn_g3_warps][G];
+-    __shared__ float sh_s[fattn_g3_warps][G];
+     const int lane = threadIdx.x % 32;
+     const int warp = threadIdx.x / 32;
+-    const int seg  = blockIdx.x;
+     const int h    = blockIdx.y;
+     const int iq   = blockIdx.z;
+ 
+@@ -155,18 +152,21 @@ static __global__ void __launch_bounds__(32*fattn_g3_warps) fattn_g3_segment_ker
+     V += h*nbv2;
+ 
+     float acc[G][4] = {};
+-    float kmax[G], sum[G];
++    float ref[G], sum[G];
+ #pragma unroll
+-    for (int g = 0; g < G; ++g) { kmax[g] = -INFINITY; sum[g] = 0.0f; }
++    for (int g = 0; g < G; ++g) { ref[g] = -1e30f; sum[g] = 0.0f; } // finite: a masked row adds exp(-inf) = 0
+ 
+-    const int end = min(n_kv, (seg + 1)*fattn_g3_segment);
+-    for (int i = seg*fattn_g3_segment + warp; i < end; i += fattn_g3_warps) {
++    const int end = min(n_kv, ((int) blockIdx.x + 1)*segment);
++    for (int i = blockIdx.x*segment + warp; i < end; i += fattn_g3_warps) {
+         const float mi = m ? __half2float(m[i]) : 0.0f;
+-        if (mi == -INFINITY) {
+-            continue;
++        float x[4], v[4];
++        if constexpr (row_stride > 0) {
++            fattn_g3_load<q8>(K + (int64_t) i*row_stride, lane, x);
++            fattn_g3_load<q8>(V + (int64_t) i*row_stride, lane, v);
++        } else {
++            fattn_g3_load<q8>(K + i*nbk1, lane, x);
++            fattn_g3_load<q8>(V + i*nbv1, lane, v);
+         }
+-        float x[4];
+-        fattn_g3_load<q8>(K + i*nbk1, lane, x);
+         float w[G];
+ #pragma unroll
+         for (int g = 0; g < G; ++g) {
+@@ -177,45 +177,34 @@ static __global__ void __launch_bounds__(32*fattn_g3_warps) fattn_g3_segment_ker
+ #pragma unroll
+             for (int g = 0; g < G; ++g) { w[g] += __shfl_xor_sync(0xFFFFFFFF, w[g], o); }
+         }
+-        fattn_g3_load<q8>(V + i*nbv1, lane, x);
++        // The sums are relative to exp(ref). ref only moves if a score is far above it, so this branch is rare. All lanes have the same scores.
++        float above = -INFINITY;
+ #pragma unroll
+-        for (int g = 0; g < G; ++g) {
+-            const float kq = w[g] + mi;
+-            // all lanes of the warp have the same kq
+-            const float nmax  = fmaxf(kmax[g], kq);
+-            const float decay = kq > kmax[g] ? expf(kmax[g] - kq) : 1.0f;
+-            const float e     = expf(kq - nmax);
+-            kmax[g] = nmax;
+-            sum[g]  = sum[g]*decay + e;
++        for (int g = 0; g < G; ++g) { w[g] += mi; above = fmaxf(above, w[g] - ref[g]); }
++        if (__builtin_expect(above > 20.0f, 0)) {
++            for (int g = 0; g < G; ++g) {
++                const float r = fmaxf(ref[g], w[g]);
++                const float decay = expf(ref[g] - r);
++                ref[g]  = r;
++                sum[g] *= decay;
+ #pragma unroll
+-            for (int k = 0; k < 4; ++k) { acc[g][k] = acc[g][k]*decay + e*x[k]; }
++                for (int k = 0; k < 4; ++k) { acc[g][k] *= decay; }
++            }
+         }
+-    }
+ #pragma unroll
+-    for (int g = 0; g < G; ++g) {
++        for (int g = 0; g < G; ++g) {
++            const float e = expf(w[g] - ref[g]);
++            sum[g] += e;
+ #pragma unroll
+-        for (int k = 0; k < 4; ++k) { sh_v[warp][g][4*lane + k] = acc[g][k]; }
+-        if (lane == 0) { sh_m[warp][g] = kmax[g]; sh_s[warp][g] = sum[g]; }
++            for (int k = 0; k < 4; ++k) { acc[g][k] += e*v[k]; }
++        }
+     }
+-    __syncthreads();
+-
+-    if (threadIdx.x < fattn_g3_D) {
+-        float * out = part + (int64_t) ((iq*n_head_kv + h)*n_seg + seg)*(G*fattn_g3_D + 2*G);
+-#pragma unroll
+-        for (int g = 0; g < G; ++g) {
+-            float mx = -INFINITY;
++    float * out = part + (int64_t) ((iq*n_head_kv + h)*n_part + blockIdx.x*fattn_g3_warps + warp)*(G*fattn_g3_D + 2*G);
+ #pragma unroll
+-            for (int w = 0; w < fattn_g3_warps; ++w) { mx = fmaxf(mx, sh_m[w][g]); }
+-            float v = 0.0f, t = 0.0f;
++    for (int g = 0; g < G; ++g) {
+ #pragma unroll
+-            for (int w = 0; w < fattn_g3_warps; ++w) {
+-                const float f = sh_m[w][g] == -INFINITY ? 0.0f : expf(sh_m[w][g] - mx);
+-                v += f*sh_v[w][g][threadIdx.x];
+-                t += f*sh_s[w][g];
+-            }
+-            out[g*fattn_g3_D + threadIdx.x] = v;
+-            if (threadIdx.x == 0) { out[G*fattn_g3_D + g] = mx; out[G*fattn_g3_D + G + g] = t; }
+-        }
++        for (int k = 0; k < 4; ++k) { out[g*fattn_g3_D + 4*lane + k] = acc[g][k]; }
++        if (lane == 0) { out[G*fattn_g3_D + g] = ref[g]; out[G*fattn_g3_D + G + g] = sum[g]; }
+     }
+ }
+ 
+@@ -244,14 +233,20 @@ static void ggml_cuda_flash_attn_ext_g3(ggml_backend_cuda_context & ctx, ggml_te
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
+     const int n_kv  = K->ne[1];
+-    const int n_seg = (n_kv + fattn_g3_segment - 1)/fattn_g3_segment;
++    const int segment = n_kv <= 4096 ? 256 : 1024; // rows per block
++    const int n_seg   = (n_kv + segment - 1)/segment;
++    const int n_part  = n_seg*fattn_g3_warps;
+     const dim3 grid (n_seg,      K->ne[2], Q->ne[1]);
+     const dim3 gridm(fattn_g3_G, K->ne[2], Q->ne[1]);
+-    ggml_cuda_pool_alloc<float> part(ctx.pool(), (int64_t) n_seg*K->ne[2]*Q->ne[1]*(fattn_g3_G*fattn_g3_D + 2*fattn_g3_G));
+-    const auto kernel = K->type == GGML_TYPE_Q8_0 ? fattn_g3_segment_kernel<true> : fattn_g3_segment_kernel<false>;
++    ggml_cuda_pool_alloc<float> part(ctx.pool(), (int64_t) n_part*K->ne[2]*Q->ne[1]*(fattn_g3_G*fattn_g3_D + 2*fattn_g3_G));
++    // the usual cache: the rows of the 8 K/V heads of a position lie side by side
++    const auto rows_are = [&](const size_t n) { return K->nb[1] == n && V->nb[1] == n; };
++    const auto kernel = K->type == GGML_TYPE_Q8_0 ?
++        (rows_are(1088) ? fattn_g3_segment_kernel<true,  1088> : fattn_g3_segment_kernel<true,  0>) :
++        (rows_are(2048) ? fattn_g3_segment_kernel<false, 2048> : fattn_g3_segment_kernel<false, 0>);
+     kernel<<<grid, 32*fattn_g3_warps, 0, ctx.stream()>>>((const char *) K->data, K->nb[1], K->nb[2], (const char *) V->data, V->nb[1], V->nb[2],
+-        (const char *) Q->data, Q->nb[1], Q->nb[2], mask ? (const char *) mask->data : nullptr, mask ? mask->nb[1] : 0, part.get(), n_kv, n_seg, K->ne[2], scale);
+-    fattn_g3_merge_kernel<<<gridm, fattn_g3_D, 0, ctx.stream()>>>(part.get(), (float *) dst->data, n_seg, K->ne[2]);
++        (const char *) Q->data, Q->nb[1], Q->nb[2], mask ? (const char *) mask->data : nullptr, mask ? mask->nb[1] : 0, part.get(), n_kv, segment, n_part, K->ne[2], scale);
++    fattn_g3_merge_kernel<<<gridm, fattn_g3_D, 0, ctx.stream()>>>(part.get(), (float *) dst->data, n_part, K->ne[2]);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-- 
+2.98.0
+

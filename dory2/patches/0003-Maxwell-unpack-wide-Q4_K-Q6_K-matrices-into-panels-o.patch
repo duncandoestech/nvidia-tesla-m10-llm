@@ -1,0 +1,178 @@
+From 201cca9a236b469dfa2a8400cfaa23475c49ff78 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:31:56 -0600
+Subject: [PATCH 03/13] Maxwell: unpack wide Q4_K/Q6_K matrices into panels of
+ 4096 columns for cuBLAS (M10_GEMM_PANELS=0: off); CONCAT dim 0 without 64 bit
+ divisions. Dory 2.0 pp1024 66 -> 93
+
+---
+ ggml/src/ggml-cuda/concat.cu   | 26 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/convert.cu  | 25 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/convert.cuh |  3 +++
+ ggml/src/ggml-cuda/mm.cu       | 29 +++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp     |  8 ++++++++
+ 5 files changed, 91 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index d5f3922da..f5098a563 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -65,6 +65,26 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
+     }
+ }
+ 
++// dim 0 with 32 bit indices: the 64 bit division per value of concat_cont<T, 0> is slow without hardware support for it
++template <typename T>
++static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont_dim0_u32(
++        const T * x, const T * y, T * dst, const uint32_t ne00, const uint3 ne0_fd, const uint32_t n, const int64_t ne3,
++        const size_t stride_x, const size_t stride_y, const size_t stride_dst) {
++    const uint32_t ne0 = ne0_fd.z;
++
++    ggml_cuda_pdl_sync();
++    for (int64_t i3 = blockIdx.y; i3 < ne3; i3 += gridDim.y) {
++        const T * x_slice   = x + i3 * stride_x;
++        const T * y_slice   = y + i3 * stride_y;
++        T *       dst_slice = dst + i3 * stride_dst;
++
++        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
++            const uint2 dm = fast_div_modulo(i, ne0_fd); // row, i0
++            dst_slice[i] = dm.y < ne00 ? x_slice[dm.x * ne00 + dm.y] : y_slice[dm.x * (ne0 - ne00) + (dm.y - ne00)];
++        }
++    }
++}
++
+ template <typename T>
+ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                              int dim, cudaStream_t stream) {
+@@ -91,6 +111,12 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
+ 
+     if (dim == 0) {
+         const ggml_cuda_kernel_launch_params launch_params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
++        // the loop index must not wrap around: n plus one stride stays below 2^32
++        if (n <= INT32_MAX) {
++            ggml_cuda_kernel_launch(concat_cont_dim0_u32<T>, launch_params, x, y, dst_d, (uint32_t) ne00, init_fastdiv_values(ne0), (uint32_t) n, ne3,
++                                    stride_x, stride_y, stride_dst);
++            return;
++        }
+         ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                                 stride_x, stride_y, stride_dst);
+         return;
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 152d8020a..17756cfb0 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -320,6 +320,31 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
+     }
+ }
+ 
++// Unpacks an [ne00, nrows] matrix into column panels: panel p holds the columns [p*panel, (p + 1)*panel) of all rows, with rows of panel values.
++template <void (*dequantize)(const void *, int64_t, float *, int)>
++static __global__ void dequantize_block_panels(const void * __restrict__ vx, float * __restrict__ y, const int blocks_per_row, const int blocks_per_panel, const int nrows) {
++    const int i   = blockIdx.x;
++    const int row = i / blocks_per_row;
++    const int ib  = i % blocks_per_row;
++    const int p   = ib / blocks_per_panel;
++    const int64_t offset = ((int64_t) (p*nrows + row)*blocks_per_panel + ib % blocks_per_panel)*QK_K;
++    dequantize(vx, i, y + offset, threadIdx.x);
++}
++
++bool ggml_cuda_dequantize_panels(const ggml_type type, const void * vx, float * y, const int64_t ne00, const int64_t nrows, const int64_t panel, cudaStream_t stream) {
++    if (ne00 % panel != 0 || panel % QK_K != 0 || ne00/QK_K*nrows > INT_MAX) {
++        return false;
++    }
++    const int bpr = ne00/QK_K;
++    const int bpp = panel/QK_K;
++    const int nb  = bpr*nrows;
++    switch (type) {
++        case GGML_TYPE_Q4_K: dequantize_block_panels<dequantize_q4_K<float>><<<nb, 32, 0, stream>>>(vx, y, bpr, bpp, nrows); return true;
++        case GGML_TYPE_Q6_K: dequantize_block_panels<dequantize_q6_K<float>><<<nb, 64, 0, stream>>>(vx, y, bpr, bpp, nrows); return true;
++        default: return false;
++    }
++}
++
+ template<typename dst_t>
+ static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+     const int nb = k / QK_K;
+diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
+index 72c9704c5..4b0d9535a 100644
+--- a/ggml/src/ggml-cuda/convert.cuh
++++ b/ggml/src/ggml-cuda/convert.cuh
+@@ -14,6 +14,9 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type);
+ 
+ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
+ 
++// false: not supported for this type or shape, nothing was launched
++bool ggml_cuda_dequantize_panels(ggml_type type, const void * vx, float * y, int64_t ne00, int64_t nrows, int64_t panel, cudaStream_t stream);
++
+ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
+ 
+ // TODO more general support for non-contiguous inputs
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ab739452d..ff1e6bd63 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -93,6 +93,31 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
+     }
+ }
+ 
++// cuBLAS reads the rows of src0 and is about 3x slower on Maxwell if they are far apart (12288 F32 values: 400 instead of 1270 GFLOP/s on a
++// Tesla M10, with padding too). So unpack wide matrices into panels of 4096 columns with compact rows and add up one GEMM per panel.
++static bool ggml_cuda_mul_mat_cublas_panels(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    static const bool enabled = getenv("M10_GEMM_PANELS") == nullptr || atoi(getenv("M10_GEMM_PANELS")) != 0;
++    constexpr int64_t panel = 4096;
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_PASCAL || src0->ne[0] < 2*panel || src0->ne[0] % panel != 0 ||
++            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->ne[1] < 32 || ggml_get_src_scale(dst, 0) != nullptr ||
++            ggml_nrows(src0) != src0->ne[1] || ggml_nrows(src1) != src1->ne[1] || !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
++        return false;
++    }
++    ggml_cuda_pool_alloc<float> src0_f32(ctx.pool(), ggml_nelements(src0));
++    cudaStream_t stream = ctx.stream();
++    if (!ggml_cuda_dequantize_panels(src0->type, src0->data, src0_f32.get(), src0->ne[0], src0->ne[1], panel, stream)) {
++        return false;
++    }
++    const float one  = 1.0f;
++    const float zero = 0.0f;
++    for (int64_t i0 = 0; i0 < src0->ne[0]; i0 += panel) {
++        CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, src0->ne[1], src1->ne[1], panel,
++            &one, src0_f32.get() + i0*src0->ne[1], panel, (const float *) src1->data + i0, src1->nb[1]/sizeof(float),
++            i0 == 0 ? &zero : &one, (float *) dst->data, dst->nb[1]/sizeof(float)));
++    }
++    return true;
++}
++
+ // returns true if the GEMM applied the weight scale of dst
+ template<ggml_type compute_type>
+ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -419,6 +444,10 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         }
+     }
+ 
++    if (compute_type == GGML_TYPE_F32 && ggml_cuda_mul_mat_cublas_panels(ctx, src0, src1, dst)) {
++        return false;
++    }
++
+     switch (compute_type) {
+         case GGML_TYPE_F32:
+             return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ce0af4c36..98a868fe2 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17459,6 +17459,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+ 
++    // wide src0, unpacked in panels on Maxwell
++    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
++        for (int64_t n : {32, 100, 512}) {
++            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 3072, n, 12288, {1, 1}, {1, 1}));
++            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  130, n,  8192, {1, 1}, {1, 1}));
++        }
++    }
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER
+-- 
+2.98.0
+

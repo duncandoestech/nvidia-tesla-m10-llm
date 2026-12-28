@@ -1,0 +1,432 @@
+From 8acd560ea142e7cf99aec5c961c8ab31f09b84ea Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:12:01 -0600
+Subject: [PATCH 06/13] Maxwell: FLASH_ATTN_EXT from SGEMMs for 256+ queries
+ (M10_ATTN_GEMM=0: off) and a kernel for 3 Q heads per K/V head with few
+ queries (M10_ATTN_G3=0: off). Dory 2.0 mixB, q8 KV: 19K read 76.7 -> 92.9,
+ decode after it 12.1 -> 13.0
+
+---
+ ggml/src/ggml-cuda/fattn-gemm.cu  | 354 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-gemm.cuh |   5 +
+ ggml/src/ggml-cuda/fattn.cu       |   4 +
+ tests/test-backend-ops.cpp        |  11 +
+ 4 files changed, 374 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/fattn-gemm.cu
+ create mode 100644 ggml/src/ggml-cuda/fattn-gemm.cuh
+
+diff --git a/ggml/src/ggml-cuda/fattn-gemm.cu b/ggml/src/ggml-cuda/fattn-gemm.cu
+new file mode 100644
+index 000000000..ea743937d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-gemm.cu
+@@ -0,0 +1,354 @@
++#include "fattn-gemm.cuh"
++#include "common-math.cuh"
++#include "ggml-quants.h"
++
++// For one K/V head and a chunk of its rows: S = K^T Q, softmax over the rows, P = V S. The chunks of the K/V rows are merged with their own maximum
++// and sum per query (as the tile kernel does within a block), so the scratch memory does not grow with the context.
++constexpr int64_t fattn_gemm_chunk_kv = 16384;
++constexpr int64_t fattn_gemm_chunk_q  = 2048;
++
++// rows of a K or V head -> compact F32 rows
++template <bool q8>
++static __global__ void fattn_gemm_unpack(const char * __restrict__ x, const size_t nb1, float * __restrict__ y, const int ne0) {
++    const char * row = x + blockIdx.x*nb1;
++    float *      out = y + (int64_t) blockIdx.x*ne0;
++    for (int i = threadIdx.x; i < ne0; i += blockDim.x) {
++        if constexpr (q8) {
++            const block_q8_0 * b = (const block_q8_0 *) row + i/QK8_0;
++            out[i] = __half2float(*(const __half *) &b->d) * (float) b->qs[i%QK8_0];
++        } else {
++            out[i] = __half2float(((const __half *) row)[i]);
++        }
++    }
++}
++
++constexpr int fattn_gemm_threads = 256;
++
++template <bool maximum>
++static __device__ __forceinline__ float fattn_gemm_reduce(volatile float * red, float x) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        const float other = __shfl_xor_sync(0xFFFFFFFF, x, o);
++        x = maximum ? fmaxf(x, other) : x + other;
++    }
++    if (threadIdx.x % 32 == 0) {
++        red[threadIdx.x/32] = x;
++    }
++    __syncthreads();
++    x = red[0];
++#pragma unroll
++    for (int w = 1; w < fattn_gemm_threads/32; ++w) {
++        x = maximum ? fmaxf(x, red[w]) : x + red[w];
++    }
++    __syncthreads();
++    return x;
++}
++
++// one block per query: s = exp(s*scale + mask - max), stats[q] = max, stats[nq + q] = sum
++static __global__ void __launch_bounds__(fattn_gemm_threads) fattn_gemm_softmax(
++        float * __restrict__ scores, const char * __restrict__ mask, const size_t mask_nb1, float * __restrict__ stats, const int nq, const int nkv, const float scale) {
++    __shared__ float red[fattn_gemm_threads/32];
++    const int q = blockIdx.x;
++    float * s = scores + (int64_t) q*nkv;
++    const __half * m = mask ? (const __half *) (mask + q*mask_nb1) : nullptr;
++
++    float smax = -INFINITY;
++    for (int i = threadIdx.x; i < nkv; i += fattn_gemm_threads) {
++        const float v = s[i]*scale + (m ? __half2float(m[i]) : 0.0f);
++        smax = fmaxf(smax, v);
++        s[i] = v;
++    }
++    smax = fattn_gemm_reduce<true>(red, smax);
++
++    float sum = 0.0f;
++    for (int i = threadIdx.x; i < nkv; i += fattn_gemm_threads) {
++        const float v = s[i];
++        const float e = v == -INFINITY ? 0.0f : expf(v - smax); // also if the whole chunk is masked
++        s[i] = e;
++        sum += e;
++    }
++    sum = fattn_gemm_reduce<false>(red, sum);
++    if (threadIdx.x == 0) {
++        stats[q]      = smax;
++        stats[nq + q] = sum;
++    }
++}
++
++// merges the result of a chunk into the running result of each query, the last chunk divides by the sum
++static __global__ void fattn_gemm_merge(
++        const float * __restrict__ part, const float * __restrict__ stats, float * __restrict__ run, float * __restrict__ dst, const int64_t ldc,
++        const int nq, const int DV, const bool first, const bool last) {
++    const int q = blockIdx.x;
++    const float pm = stats[q];
++    const float ps = stats[nq + q];
++    const float rm = first ? -INFINITY : run[q];
++    const float rs = first ? 0.0f      : run[nq + q];
++    const float m  = fmaxf(pm, rm);
++    const float fp = pm == -INFINITY ? 0.0f : expf(pm - m);
++    const float fr = rm == -INFINITY ? 0.0f : expf(rm - m);
++    const float s  = fp*ps + fr*rs;
++    const float f  = last ? 1.0f/s : 1.0f;
++    float * out = dst + q*ldc;
++    for (int i = threadIdx.x; i < DV; i += blockDim.x) {
++        const float old = first ? 0.0f : fr*out[i];
++        out[i] = (fp*part[(int64_t) q*DV + i] + old)*f;
++    }
++    __syncthreads(); // all threads have read run
++    if (threadIdx.x == 0) {
++        run[q]      = m;
++        run[nq + q] = s;
++    }
++}
++
++// Few queries with 3 Q heads per K/V head: the tile and vec kernels have no GQA 3 variant and read K and V once per Q head. Here one block takes
++// a segment of the K/V rows for one K/V head and one query and serves all 3 Q heads, a second kernel merges the segments.
++constexpr int fattn_g3_warps   = 8;
++constexpr int fattn_g3_segment = 512; // rows per block
++constexpr int fattn_g3_G       = 3;
++constexpr int fattn_g3_D       = 128;
++
++template <bool q8>
++static __device__ __forceinline__ void fattn_g3_load(const char * row, const int lane, float (&x)[4]) {
++    if constexpr (q8) {
++        const block_q8_0 * b = (const block_q8_0 *) row + lane/8;
++        const float d = __half2float(*(const __half *) &b->d);
++        const int8_t * q = b->qs + 4*(lane%8);
++        // the blocks have 34 bytes, so the 4 values are aligned to 2 bytes only
++        const int lo = ((const int16_t *) q)[0];
++        const int hi = ((const int16_t *) q)[1];
++        x[0] = d*(float) (int8_t) lo;
++        x[1] = d*(float) (lo >> 8);
++        x[2] = d*(float) (int8_t) hi;
++        x[3] = d*(float) (hi >> 8);
++    } else {
++        const uint2 v = ((const uint2 *) row)[lane];
++        const float2 p = __half22float2(*(const __half2 *) &v.x);
++        const float2 r = __half22float2(*(const __half2 *) &v.y);
++        x[0] = p.x; x[1] = p.y; x[2] = r.x; x[3] = r.y;
++    }
++}
++
++// part: [D*G + 2*G] values per (segment, K/V head, query): the sums of V, then max and sum per Q head
++template <bool q8>
++static __global__ void __launch_bounds__(32*fattn_g3_warps) fattn_g3_segment_kernel(
++        const char * __restrict__ K, const size_t nbk1, const size_t nbk2, const char * __restrict__ V, const size_t nbv1, const size_t nbv2,
++        const char * __restrict__ Q, const size_t nbq1, const size_t nbq2, const char * __restrict__ mask, const size_t nbm1,
++        float * __restrict__ part, const int n_kv, const int n_seg, const int n_head_kv, const float scale) {
++    constexpr int G = fattn_g3_G;
++    __shared__ float sh_v[fattn_g3_warps][G][fattn_g3_D];
++    __shared__ float sh_m[fattn_g3_warps][G];
++    __shared__ float sh_s[fattn_g3_warps][G];
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const int seg  = blockIdx.x;
++    const int h    = blockIdx.y;
++    const int iq   = blockIdx.z;
++
++    float q[G][4];
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++        const float4 v = ((const float4 *) (Q + (size_t) (h*G + g)*nbq2 + iq*nbq1))[lane];
++        q[g][0] = v.x*scale; q[g][1] = v.y*scale; q[g][2] = v.z*scale; q[g][3] = v.w*scale;
++    }
++    const __half * m = mask ? (const __half *) (mask + iq*nbm1) : nullptr;
++    K += h*nbk2;
++    V += h*nbv2;
++
++    float acc[G][4] = {};
++    float kmax[G], sum[G];
++#pragma unroll
++    for (int g = 0; g < G; ++g) { kmax[g] = -INFINITY; sum[g] = 0.0f; }
++
++    const int end = min(n_kv, (seg + 1)*fattn_g3_segment);
++    for (int i = seg*fattn_g3_segment + warp; i < end; i += fattn_g3_warps) {
++        const float mi = m ? __half2float(m[i]) : 0.0f;
++        if (mi == -INFINITY) {
++            continue;
++        }
++        float x[4];
++        fattn_g3_load<q8>(K + i*nbk1, lane, x);
++        float w[G];
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++            w[g] = q[g][0]*x[0] + q[g][1]*x[1] + q[g][2]*x[2] + q[g][3]*x[3];
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++#pragma unroll
++            for (int g = 0; g < G; ++g) { w[g] += __shfl_xor_sync(0xFFFFFFFF, w[g], o); }
++        }
++        fattn_g3_load<q8>(V + i*nbv1, lane, x);
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++            const float kq = w[g] + mi;
++            // all lanes of the warp have the same kq
++            const float nmax  = fmaxf(kmax[g], kq);
++            const float decay = kq > kmax[g] ? expf(kmax[g] - kq) : 1.0f;
++            const float e     = expf(kq - nmax);
++            kmax[g] = nmax;
++            sum[g]  = sum[g]*decay + e;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) { acc[g][k] = acc[g][k]*decay + e*x[k]; }
++        }
++    }
++#pragma unroll
++    for (int g = 0; g < G; ++g) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) { sh_v[warp][g][4*lane + k] = acc[g][k]; }
++        if (lane == 0) { sh_m[warp][g] = kmax[g]; sh_s[warp][g] = sum[g]; }
++    }
++    __syncthreads();
++
++    if (threadIdx.x < fattn_g3_D) {
++        float * out = part + (int64_t) ((iq*n_head_kv + h)*n_seg + seg)*(G*fattn_g3_D + 2*G);
++#pragma unroll
++        for (int g = 0; g < G; ++g) {
++            float mx = -INFINITY;
++#pragma unroll
++            for (int w = 0; w < fattn_g3_warps; ++w) { mx = fmaxf(mx, sh_m[w][g]); }
++            float v = 0.0f, t = 0.0f;
++#pragma unroll
++            for (int w = 0; w < fattn_g3_warps; ++w) {
++                const float f = sh_m[w][g] == -INFINITY ? 0.0f : expf(sh_m[w][g] - mx);
++                v += f*sh_v[w][g][threadIdx.x];
++                t += f*sh_s[w][g];
++            }
++            out[g*fattn_g3_D + threadIdx.x] = v;
++            if (threadIdx.x == 0) { out[G*fattn_g3_D + g] = mx; out[G*fattn_g3_D + G + g] = t; }
++        }
++    }
++}
++
++static __global__ void fattn_g3_merge_kernel(const float * __restrict__ part, float * __restrict__ dst, const int n_seg, const int n_head_kv) {
++    constexpr int G    = fattn_g3_G;
++    constexpr int size = G*fattn_g3_D + 2*G;
++    const int g  = blockIdx.x;
++    const int h  = blockIdx.y;
++    const int iq = blockIdx.z;
++    part += (int64_t) (iq*n_head_kv + h)*n_seg*size;
++    float mx = -INFINITY;
++    for (int s = 0; s < n_seg; ++s) { mx = fmaxf(mx, part[s*size + G*fattn_g3_D + g]); }
++    float v = 0.0f, t = 0.0f;
++    for (int s = 0; s < n_seg; ++s) {
++        const float ms = part[s*size + G*fattn_g3_D + g];
++        const float f  = ms == -INFINITY ? 0.0f : expf(ms - mx);
++        v += f*part[s*size + g*fattn_g3_D + threadIdx.x];
++        t += f*part[s*size + G*fattn_g3_D + G + g];
++    }
++    dst[(int64_t) ((iq*n_head_kv + h)*G + g)*fattn_g3_D + threadIdx.x] = v/t;
++}
++
++static void ggml_cuda_flash_attn_ext_g3(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float scale) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const int n_kv  = K->ne[1];
++    const int n_seg = (n_kv + fattn_g3_segment - 1)/fattn_g3_segment;
++    const dim3 grid (n_seg,      K->ne[2], Q->ne[1]);
++    const dim3 gridm(fattn_g3_G, K->ne[2], Q->ne[1]);
++    ggml_cuda_pool_alloc<float> part(ctx.pool(), (int64_t) n_seg*K->ne[2]*Q->ne[1]*(fattn_g3_G*fattn_g3_D + 2*fattn_g3_G));
++    const auto kernel = K->type == GGML_TYPE_Q8_0 ? fattn_g3_segment_kernel<true> : fattn_g3_segment_kernel<false>;
++    kernel<<<grid, 32*fattn_g3_warps, 0, ctx.stream()>>>((const char *) K->data, K->nb[1], K->nb[2], (const char *) V->data, V->nb[1], V->nb[2],
++        (const char *) Q->data, Q->nb[1], Q->nb[2], mask ? (const char *) mask->data : nullptr, mask ? mask->nb[1] : 0, part.get(), n_kv, n_seg, K->ne[2], scale);
++    fattn_g3_merge_kernel<<<gridm, fattn_g3_D, 0, ctx.stream()>>>(part.get(), (float *) dst->data, n_seg, K->ne[2]);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++bool ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    // M10_ATTN_GEMM: the smallest number of queries for this path, 0 turns it off
++    static const int min_q = getenv("M10_ATTN_GEMM") ? atoi(getenv("M10_ATTN_GEMM")) : 256;
++
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    float scale, max_bias, softcap;
++    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
++
++    // M10_ATTN_G3=0 turns the kernel for 3 Q heads per K/V head and few queries off
++    static const bool use_g3 = getenv("M10_ATTN_G3") == nullptr || atoi(getenv("M10_ATTN_G3")) != 0;
++    const bool g3   = use_g3 && Q->ne[1] <= 8 && Q->ne[2] == fattn_g3_G*K->ne[2] && K->ne[0] == fattn_g3_D && V->ne[0] == fattn_g3_D &&
++        K->type == V->type && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && K->nb[1] % (K->type == GGML_TYPE_Q8_0 ? 2 : 8) == 0 &&
++        V->nb[1] % (K->type == GGML_TYPE_Q8_0 ? 2 : 8) == 0 && K->nb[2] % (K->type == GGML_TYPE_Q8_0 ? 2 : 8) == 0 && V->nb[2] % (K->type == GGML_TYPE_Q8_0 ? 2 : 8) == 0;
++    const bool gemm = min_q > 0 && Q->ne[1] >= min_q;
++
++    if ((!g3 && !gemm) || ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_PASCAL || max_bias != 0.0f || softcap != 0.0f) {
++        return false;
++    }
++    for (int i = 4; i < GGML_MAX_SRC; ++i) {
++        if (dst->src[i]) {
++            return false;
++        }
++    }
++    for (const ggml_tensor * t : { K, V }) {
++        if ((t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_Q8_0) || t->nb[0] != ggml_type_size(t->type) || t->ne[0] % 32 != 0) {
++            return false;
++        }
++    }
++    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || Q->nb[0] != sizeof(float) || !ggml_is_contiguous(dst) ||
++            Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || Q->nb[1] % sizeof(float) != 0 || Q->ne[2] % K->ne[2] != 0 ||
++            (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[0] != 2))) {
++        return false;
++    }
++    if (g3) {
++        ggml_cuda_flash_attn_ext_g3(ctx, dst, scale);
++        return true;
++    }
++    const int64_t D      = K->ne[0];
++    const int64_t DV     = V->ne[0];
++    const int64_t n_kv   = K->ne[1];
++    const int64_t n_q    = Q->ne[1];
++    const int64_t n_head = Q->ne[2];
++    const int64_t gqa    = n_head/K->ne[2];
++    const int64_t ldq    = Q->nb[1]/sizeof(float);
++    const int64_t ldc    = dst->ne[0]*dst->ne[1]; // dst: [DV, n_head, n_q]
++    GGML_ASSERT(dst->ne[0] == DV && dst->ne[1] == n_head && dst->ne[2] == n_q);
++
++    const int64_t ckv = std::min(n_kv, fattn_gemm_chunk_kv);
++    const int64_t cq  = std::min(n_q,  fattn_gemm_chunk_q);
++    ggml_cuda_pool_alloc<float> K_f32 (ctx.pool(), D*ckv);
++    ggml_cuda_pool_alloc<float> V_f32 (ctx.pool(), DV*ckv);
++    ggml_cuda_pool_alloc<float> scores(ctx.pool(), ckv*cq);
++    ggml_cuda_pool_alloc<float> part  (ctx.pool(), DV*cq);
++    ggml_cuda_pool_alloc<float> stats (ctx.pool(), 2*cq);
++    ggml_cuda_pool_alloc<float> run   (ctx.pool(), 2*n_q*gqa);
++
++    cudaStream_t   stream = ctx.stream();
++    cublasHandle_t blas   = ctx.cublas_handle();
++    const float one  = 1.0f;
++    const float zero = 0.0f;
++    const auto unpack = [&](const ggml_tensor * t, const int64_t h, const int64_t i0, const int64_t n, float * y) {
++        const char * x = (const char *) t->data + h*t->nb[2] + i0*t->nb[1];
++        if (t->type == GGML_TYPE_Q8_0) {
++            fattn_gemm_unpack<true ><<<n, 128, 0, stream>>>(x, t->nb[1], y, t->ne[0]);
++        } else {
++            fattn_gemm_unpack<false><<<n, 128, 0, stream>>>(x, t->nb[1], y, t->ne[0]);
++        }
++    };
++    for (int64_t h = 0; h < K->ne[2]; ++h) {
++        for (int64_t i0 = 0; i0 < n_kv; i0 += ckv) {
++            const int64_t nk = std::min(ckv, n_kv - i0);
++            unpack(K, h, i0, nk, K_f32.get());
++            unpack(V, h, i0, nk, V_f32.get());
++            for (int64_t g = 0; g < gqa; ++g) {
++                const int64_t head = h*gqa + g;
++                for (int64_t q0 = 0; q0 < n_q; q0 += cq) {
++                    const int64_t nq = std::min(cq, n_q - q0);
++                    CUBLAS_CHECK(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, nk, nq, D, &one, K_f32.get(), D,
++                        (const float *) ((const char *) Q->data + head*Q->nb[2]) + q0*ldq, ldq, &zero, scores.get(), nk));
++                    const char * mask_d = mask ? (const char *) mask->data + q0*mask->nb[1] + i0*sizeof(ggml_fp16_t) : nullptr;
++                    fattn_gemm_softmax<<<nq, fattn_gemm_threads, 0, stream>>>(scores.get(), mask_d, mask ? mask->nb[1] : 0, stats.get(), nq, nk, scale);
++                    CUBLAS_CHECK(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, DV, nq, nk, &one, V_f32.get(), DV, scores.get(), nk, &zero, part.get(), DV));
++                    fattn_gemm_merge<<<nq, 128, 0, stream>>>(part.get(), stats.get(), run.get() + 2*(g*n_q + q0), (float *) dst->data + head*DV + q0*ldc, ldc,
++                        nq, DV, i0 == 0, i0 + nk == n_kv);
++                }
++            }
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/fattn-gemm.cuh b/ggml/src/ggml-cuda/fattn-gemm.cuh
+new file mode 100644
+index 000000000..160e62326
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-gemm.cuh
+@@ -0,0 +1,5 @@
++#pragma once
++#include "common-context.cuh"
++
++// FLASH_ATTN_EXT for long batches from cuBLAS SGEMMs, for GPUs without tensor cores. Returns false if it does not apply, then nothing was launched.
++bool ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 5f88ce8f8..e9d75abd9 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,3 +1,4 @@
++#include "fattn-gemm.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -1121,6 +1122,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         ggml_cuda_flash_attn_ext(ctx, &dst_head);
+         return;
+     }
++    if (ggml_cuda_flash_attn_ext_gemm(ctx, dst)) {
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3d63c71d2..e4c58ce2f 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17463,6 +17463,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+ 
++    // 3 Q heads per K/V head, few and many queries, more K/V rows than one chunk
++    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int64_t kv : {256, 768, 5120, 20480}) {
++            for (int64_t nb : {1, 2, 8, 300}) {
++                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
++            }
++        }
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1024, 2100, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 1024, 300, false, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
++    }
++
+     // wide src0, unpacked in panels on Maxwell
+     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+         for (int64_t n : {32, 100, 512}) {
+-- 
+2.98.0
+

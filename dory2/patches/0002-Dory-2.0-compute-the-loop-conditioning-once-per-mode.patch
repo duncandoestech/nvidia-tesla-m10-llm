@@ -1,0 +1,209 @@
+From 3c0f5f5b780eeab512ae6ee36b84df8e3abe7fb5 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:14:39 -0600
+Subject: [PATCH 02/13] Dory 2.0: compute the loop conditioning once per model
+ (M10_LOOP_CONST=0: per graph). SB-Q4_K_XL, 2 loops, 1 die: decode 11.1 ->
+ 11.9, same text
+
+---
+ src/models/dory2.cpp | 108 +++++++++++++++++++++++++++++++++++++++----
+ src/models/models.h  |  17 +++++++
+ 2 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 5c2dac546..2b394e7eb 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -156,6 +156,95 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+     }
+ }
+ 
++const llama_model_dory2::loop_const * llama_model_dory2::get_consts() const {
++    std::call_once(consts_once, [&]() {
++        const char * env = getenv("M10_LOOP_CONST");
++        if ((env && atoi(env) == 0) || no_alloc()) {
++            return;
++        }
++        // all inputs must sit on one device: that device computes the values and keeps them
++        ggml_backend_dev_t dev = nullptr;
++        bool one_dev = true;
++        const auto see = [&](const ggml_tensor * t) {
++            if (!t) { return; }
++            ggml_backend_dev_t d = t->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) : nullptr;
++            one_dev = one_dev && d && (!dev || d == dev);
++            dev = d;
++        };
++        const auto see_linear = [&](const linear & l) { see(l.weight); see(l.bias); };
++        for (const auto * l : { &cond_up, &cond_down, &entry_gamma, &entry_beta, &exit_gate, &input_mix }) { see_linear(*l); }
++        for (const auto & c : cond) { see_linear(c.gamma); see_linear(c.beta); see_linear(c.gate); see_linear(c.adapter_gate); }
++        if (!one_dev || !dev) {
++            return;
++        }
++        const size_t n_max = 64 + 32*cond.size() + 64*n_loops;
++        ggml_init_params ip = { ggml_tensor_overhead()*n_max + ggml_graph_overhead_custom(n_max, false), nullptr, true };
++        ggml_context * ctx = ggml_init(ip);
++        ggml_cgraph * gf = ggml_new_graph_custom(ctx, n_max, false);
++        auto res = std::make_unique<loop_const>();
++        res->ctx = ggml_init({ ggml_tensor_overhead()*(4*cond.size() + 4*n_loops), nullptr, true });
++        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> outs;
++        const auto keep = [&](ggml_tensor * t) {
++            ggml_build_forward_expand(gf, t);
++            ggml_set_output(t);
++            outs.push_back({ t, ggml_new_tensor(res->ctx, GGML_TYPE_F32, 1, t->ne) });
++            return outs.back().second;
++        };
++        const auto lin = [&](const linear & l, ggml_tensor * cur) { return ggml_add(ctx, ggml_mul_mat(ctx, l.weight, cur), l.bias); };
++        // same formula as graph::build_condition
++        const int half = n_cond/2;
++        const auto condition = [&](float progress, float budget) {
++            auto * freq = ggml_exp(ctx, ggml_scale(ctx, ggml_arange(ctx, 0, half, 1), -logf(100.0f)/half));
++            const auto embed = [&](float value) {
++                auto * args = ggml_scale(ctx, freq, 100.0f*value);
++                return ggml_concat(ctx, ggml_cos(ctx, args), ggml_sin(ctx, args), 0);
++            };
++            return lin(cond_down, ggml_silu(ctx, lin(cond_up, ggml_concat(ctx, embed(progress), embed(budget), 0))));
++        };
++        const float budget = float(std::min(n_loops, max_loops))/max_loops;
++        std::vector<ggml_tensor *> cs;
++        for (uint32_t k = 0; k < n_loops; ++k) {
++            auto * c = condition(float(k + 1)/n_loops, budget);
++            cs.push_back(c);
++            loop_const::entry e;
++            if (k > 0) {
++                e.gamma = keep(ggml_scale_bias(ctx, lin(entry_gamma, c), 1.0f, 1.0f));
++                e.beta  = keep(lin(entry_beta, c));
++                if (input_mixing) { e.mix = keep(lin(input_mix, c)); }
++            }
++            e.exit_gate = keep(ggml_scale_bias(ctx, lin(exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f));
++            res->loops.push_back(e);
++        }
++        res->layers.resize(cond.size());
++        for (size_t il = n_input; il < cond.size(); ++il) {
++            auto * c = cs[std::min<size_t>((il - n_input)/n_recurrent, n_loops - 1)];
++            auto & l = res->layers[il];
++            l.gamma = keep(ggml_scale_bias(ctx, lin(cond[il].gamma, c), 1.0f, 1.0f));
++            l.beta  = keep(lin(cond[il].beta, c));
++            l.gate  = keep(ggml_scale_bias(ctx, lin(cond[il].gate, c), 1.0f, 1.0f));
++            if (cond[il].adapter_down) { l.adapter_gate = keep(lin(cond[il].adapter_gate, c)); }
++        }
++        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++        ggml_backend_buffer_t tmp = backend ? ggml_backend_alloc_ctx_tensors(ctx, backend) : nullptr;
++        res->buf = backend ? ggml_backend_alloc_ctx_tensors(res->ctx, backend) : nullptr;
++        if (tmp && res->buf && ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
++            ggml_backend_buffer_set_usage(res->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            std::vector<uint8_t> data;
++            for (const auto & o : outs) {
++                data.resize(ggml_nbytes(o.first));
++                ggml_backend_tensor_get(o.first, data.data(), 0, data.size());
++                ggml_backend_tensor_set(o.second, data.data(), 0, data.size());
++            }
++            LLAMA_LOG_INFO("%s: loop conditioning computed once: %zu vectors on %s\n", __func__, outs.size(), ggml_backend_dev_name(dev));
++            consts = std::move(res);
++        }
++        ggml_backend_buffer_free(tmp);
++        if (backend) { ggml_backend_free(backend); }
++        ggml_free(ctx);
++    });
++    return consts.get();
++}
++
+ std::unique_ptr<llm_graph_context> llama_model_dory2::build_arch_graph(const llm_graph_params & params) const {
+     return std::make_unique<graph>(*this, params);
+ }
+@@ -183,8 +272,9 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+     auto * inp = build_inp_mem_hybrid();
+     const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
+     std::vector<ggml_tensor *> conditions;
++    lc = loras->empty() ? model.get_consts() : nullptr;
+     for (uint32_t k = 0; k < model.n_loops; ++k) {
+-        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
++        conditions.push_back(lc ? lc->loops[k].exit_gate : build_condition(float(k + 1)/model.n_loops, budget));
+     }
+     auto * alpha = ggml_softplus(ctx0, model.state_alpha);
+     int il = 0;
+@@ -198,11 +288,11 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+         auto * loop_input = ggml_add(ctx0, state, input_h);
+         cur = loop_input;
+         if (k > 0) {
+-            auto * scale = ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
++            auto * scale = lc ? lc->loops[k].gamma : ggml_scale_bias(ctx0, build_linear(model.entry_gamma, c), 1.0f, 1.0f);
+             cur = build_norm(cur, model.entry_norm, nullptr, LLM_NORM_RMS, il);
+-            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(model.entry_beta, c));
++            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), lc ? lc->loops[k].beta : build_linear(model.entry_beta, c));
+             if (model.input_mixing) {
+-                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, build_linear(model.input_mix, c)));
++                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, input_h, lc ? lc->loops[k].mix : build_linear(model.input_mix, c)));
+             }
+         }
+         for (uint32_t i = 0; i < model.n_recurrent; ++i) {
+@@ -210,7 +300,7 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+         }
+         auto * beta = ggml_mul(ctx0, ggml_sigmoid(ctx0, build_linear(model.state_update, loop_input)), alpha);
+         auto * new_state = ggml_add(ctx0, state, ggml_mul(ctx0, beta, ggml_sub(ctx0, cur, state)));
+-        auto * gate = ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
++        auto * gate = lc ? lc->loops[k].exit_gate : ggml_scale_bias(ctx0, build_linear(model.exit_gate, c), 1.0f, k == 0 ? 1.0f : 0.0f);
+         state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
+     }
+     cur = state;
+@@ -234,12 +324,12 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
+     cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+     ggml_tensor * gate = nullptr;
+     if (condition) {
+-        auto * scale = ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
+-        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), build_linear(c.beta, condition));
+-        gate = ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
++        auto * scale = lc ? lc->layers[il].gamma : ggml_scale_bias(ctx0, build_linear(c.gamma, condition), 1.0f, 1.0f);
++        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, scale), lc ? lc->layers[il].beta : build_linear(c.beta, condition));
++        gate = lc ? lc->layers[il].gate : ggml_scale_bias(ctx0, build_linear(c.gate, condition), 1.0f, 1.0f);
+         if (c.adapter_down) {
+             auto * adapter = build_lora_mm(c.adapter_down, cur);
+-            adapter = ggml_mul(ctx0, adapter, build_linear(c.adapter_gate, condition));
++            adapter = ggml_mul(ctx0, adapter, lc ? lc->layers[il].adapter_gate : build_linear(c.adapter_gate, condition));
+             cur = ggml_add(ctx0, cur, build_lora_mm(c.adapter_up, adapter));
+         }
+     }
+diff --git a/src/models/models.h b/src/models/models.h
+index aabb22580..ae57ed9b0 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -7,6 +7,7 @@
+ // note: almost all graphs require at least sqrtf, so include cmath globally
+ #include <cmath>
+ #include <map>
++#include <mutex>
+ 
+ class llama_memory_hybrid_idx_context;
+ 
+@@ -183,6 +184,21 @@ struct llama_model_dory2 : public llama_model_base {
+         ggml_tensor * adapter_down = nullptr;
+     };
+ 
++    // The conditioning depends on the loop index and the loop count only, so it is computed once per model
++    // (M10_LOOP_CONST=0: in every graph, as upstream).
++    struct loop_const {
++        struct layer { ggml_tensor * gamma = nullptr, * beta = nullptr, * gate = nullptr, * adapter_gate = nullptr; };
++        struct entry { ggml_tensor * gamma = nullptr, * beta = nullptr, * mix = nullptr, * exit_gate = nullptr; };
++        std::vector<layer> layers; // per virtual layer
++        std::vector<entry> loops;  // per loop
++        ggml_context * ctx = nullptr;
++        ggml_backend_buffer_t buf = nullptr;
++        ~loop_const() { ggml_backend_buffer_free(buf); ggml_free(ctx); }
++    };
++    mutable std::once_flag consts_once;
++    mutable std::unique_ptr<loop_const> consts;
++    const loop_const * get_consts() const; // nullptr: compute it in the graph
++
+     uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
+     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
+     bool input_mixing = false;
+@@ -204,6 +220,7 @@ struct llama_model_dory2 : public llama_model_base {
+ 
+     struct graph : public llm_build_delta_net_base {
+         const llama_model_dory2 & model;
++        const loop_const * lc = nullptr;
+ 
+         graph(const llama_model_dory2 & model, const llm_graph_params & params);
+         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
+-- 
+2.98.0
+

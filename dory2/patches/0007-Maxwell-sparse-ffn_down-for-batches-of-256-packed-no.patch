@@ -1,0 +1,142 @@
+From cb2daa4e917637740347eb5f39ece37d2419f0e9 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:59:22 -0600
+Subject: [PATCH 07/13] Maxwell: sparse ffn_down for batches of 256+ (packed
+ non-zero lists, weights of a chunk in shared memory; M10_SPARSE_MM=0: off).
+ Dory 2.0 mixB pp2048 105.0 -> 114.2, KLD 0.01225 -> 0.01228
+
+---
+ ggml/src/ggml-cuda/mmv-sparse.cu | 107 ++++++++++++++++++++++++++++++-
+ 1 file changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmv-sparse.cu b/ggml/src/ggml-cuda/mmv-sparse.cu
+index d62fa7081..df4da571a 100644
+--- a/ggml/src/ggml-cuda/mmv-sparse.cu
++++ b/ggml/src/ggml-cuda/mmv-sparse.cu
+@@ -46,17 +46,122 @@ static __global__ void __launch_bounds__(32*mmv_sparse_warps) mmv_sparse_kernel(
+     }
+ }
+ 
++// Many columns: the inputs are first packed into lists of non-zeros per column and chunk of 128 inputs. A block then computes 128 outputs of a
++// group of columns, it keeps the weights of one chunk at a time in shared memory as pairs of BF16.
++constexpr int mm_sparse_chunk = 128;
++constexpr int mm_sparse_warps = 32;
++constexpr int mm_sparse_cols  = 256;
++
++// list entry: the upper 25 bits of the value | index in the chunk, a 0 ends a list with less than 128 entries
++static __global__ void mm_sparse_pack_kernel(const float * __restrict__ x, const size_t s11, uint32_t * __restrict__ list, const int ne00) {
++    __shared__ int count[mm_sparse_chunk/32];
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const uint32_t v    = __float_as_uint(x[blockIdx.y*s11 + blockIdx.x*mm_sparse_chunk + threadIdx.x]) & ~127u;
++    const bool     nz   = (v << 1) != 0;
++    const uint32_t mask = __ballot_sync(0xFFFFFFFF, nz);
++    if (lane == 0) {
++        count[warp] = __popc(mask);
++    }
++    __syncthreads();
++    int pos   = __popc(mask & ((1u << lane) - 1));
++    int total = 0;
++#pragma unroll
++    for (int w = 0; w < mm_sparse_chunk/32; ++w) {
++        pos   += w < warp ? count[w] : 0;
++        total += count[w];
++    }
++    list += (size_t) blockIdx.y*ne00 + blockIdx.x*mm_sparse_chunk;
++    if (nz) {
++        list[pos] = v | threadIdx.x;
++    }
++    if (threadIdx.x == 0 && total < mm_sparse_chunk) {
++        list[total] = 0;
++    }
++}
++
++static __device__ __forceinline__ void mm_sparse_add(float4 & sum, const uint32_t entry, const uint2 w) {
++    const float x = __uint_as_float(entry & ~127u);
++    sum.x += x*__uint_as_float(w.x << 16);
++    sum.y += x*__uint_as_float(w.x & 0xFFFF0000u);
++    sum.z += x*__uint_as_float(w.y << 16);
++    sum.w += x*__uint_as_float(w.y & 0xFFFF0000u);
++}
++
++static __global__ void __launch_bounds__(32*mm_sparse_warps) mm_sparse_kernel(
++        const char * __restrict__ wt, const size_t row_size, const uint32_t * __restrict__ list, float * __restrict__ y, const size_t s1,
++        const int ne00, const int ne01, const int ne11) {
++    __shared__ uint2 weights[mm_sparse_chunk][32];
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const int c    = blockIdx.x;
++    const int col0 = blockIdx.y*mm_sparse_cols;
++    const int col1 = min(ne11, col0 + mm_sparse_cols);
++
++    for (int i0 = 0; i0 < ne00; i0 += mm_sparse_chunk) {
++        for (int i = warp; i < mm_sparse_chunk; i += mm_sparse_warps) {
++            const char * row = wt + (size_t) (i0 + i)*row_size;
++            const int    q   = *(const int *) (row + c*128 + lane*4);
++            const float  d   = __half2float(*(const __half *) (row + ne01 + (c*4 + lane/8)*2));
++            // rounded to BF16
++            const uint32_t w0 = __float_as_uint(d*(float) (int8_t) (q))       + 0x8000u;
++            const uint32_t w1 = __float_as_uint(d*(float) (int8_t) (q >> 8))  + 0x8000u;
++            const uint32_t w2 = __float_as_uint(d*(float) (int8_t) (q >> 16)) + 0x8000u;
++            const uint32_t w3 = __float_as_uint(d*(float) (q >> 24))          + 0x8000u;
++            weights[i][lane] = make_uint2((w0 >> 16) | (w1 & 0xFFFF0000u), (w2 >> 16) | (w3 & 0xFFFF0000u));
++        }
++        __syncthreads();
++        for (int col = col0 + warp; col < col1; col += mm_sparse_warps) {
++            const uint32_t * p   = list + (size_t) col*ne00 + i0;
++            float4         * out = (float4 *) (y + col*s1 + c*128 + lane*4);
++            // the loads are issued ahead of their use, the kernel is bound by their latency
++            uint4  e   = *(const uint4 *) p;
++            float4 sum = i0 ? *out : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            for (int j = 4; e.x; j += 4) {
++                // the words after the end of the list are not initialized
++                if (!e.y) { e.z = 0; }
++                if (!e.z) { e.w = 0; }
++                const uint4 next = e.w && j < mm_sparse_chunk ? *(const uint4 *) (p + j) : make_uint4(0, 0, 0, 0);
++                const uint2 a = weights[e.x & 127][lane];
++                const uint2 b = weights[e.y & 127][lane];
++                const uint2 g = weights[e.z & 127][lane];
++                const uint2 h = weights[e.w & 127][lane];
++                mm_sparse_add(sum, e.x, a);
++                mm_sparse_add(sum, e.y, b);
++                mm_sparse_add(sum, e.z, g);
++                mm_sparse_add(sum, e.w, h);
++                e = next;
++            }
++            *out = sum;
++        }
++        __syncthreads();
++    }
++}
++
+ bool ggml_cuda_mul_mat_sparse(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const ggml_tensor * wt   = dst->src[5];
+     static const bool enabled = getenv("M10_SPARSE_FFN") == nullptr || atoi(getenv("M10_SPARSE_FFN")) != 0;
+-    if (!enabled || wt == nullptr || src1->ne[1] > 8 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++    // M10_SPARSE_MM: the smallest number of columns for the packed kernel, 0 turns it off
++    static const int min_many = getenv("M10_SPARSE_MM") ? atoi(getenv("M10_SPARSE_MM")) : 256;
++    const bool many = min_many > 0 && src1->ne[1] > 8 && src1->ne[1] >= min_many && src0->ne[0] % mm_sparse_chunk == 0 && dst->nb[1] % 16 == 0;
++    if (!enabled || wt == nullptr || (src1->ne[1] > 8 && !many) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+     GGML_ASSERT(src0->ne[0] % 32 == 0 && src0->ne[1] % 128 == 0 && ggml_nrows(src1) == src1->ne[1] && ggml_nrows(src0) == src0->ne[1]);
+     GGML_ASSERT(wt->type == GGML_TYPE_I8 && wt->ne[1] == src0->ne[0] && wt->ne[0] >= src0->ne[1] + src0->ne[1]/16 && wt->nb[1] % 128 == 0);
+     GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++    if (many) {
++        ggml_cuda_pool_alloc<uint32_t> list(ctx.pool(), src0->ne[0]*src1->ne[1]);
++        const dim3 grid_pack(src0->ne[0]/mm_sparse_chunk, src1->ne[1]);
++        const dim3 grid_mm  (src0->ne[1]/128, (src1->ne[1] + mm_sparse_cols - 1)/mm_sparse_cols);
++        mm_sparse_pack_kernel<<<grid_pack, mm_sparse_chunk, 0, ctx.stream()>>>((const float *) src1->data, src1->nb[1]/sizeof(float), list.get(), src0->ne[0]);
++        mm_sparse_kernel<<<grid_mm, 32*mm_sparse_warps, 0, ctx.stream()>>>((const char *) wt->data, wt->nb[1], list.get(),
++            (float *) dst->data, dst->nb[1]/sizeof(float), src0->ne[0], src0->ne[1], src1->ne[1]);
++        CUDA_CHECK(cudaGetLastError());
++        return true;
++    }
+     const dim3 grid(src0->ne[1]/128, src1->ne[1]);
+     mmv_sparse_kernel<<<grid, 32*mmv_sparse_warps, 0, ctx.stream()>>>((const char *) wt->data, wt->nb[1], (const float *) src1->data,
+         src1->nb[1]/sizeof(float), (float *) dst->data, dst->nb[1]/sizeof(float), src0->ne[0], src0->ne[1]);
+-- 
+2.98.0
+
