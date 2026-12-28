@@ -1,0 +1,177 @@
+From d2b861f24a2dbcaad55fc117d8b1948eb7ca45c7 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:28:59 -0600
+Subject: [PATCH 10/13] Dory 2.0: ffn_down stays in host memory, the CUDA
+ device only holds its transposed copy (M10_FFN_HOST=0: off), -680 MiB; sparse
+ ffn_down from 9 tokens on: pp64 38.8 -> 52.9
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu  |  3 +++
+ ggml/src/ggml-cuda/mmv-sparse.cu |  7 +++---
+ src/llama-model-loader.cpp       |  2 +-
+ src/llama-model-loader.h         |  1 +
+ src/models/dory2.cpp             | 43 +++++++++++++++++++++++++++-----
+ src/models/models.h              |  1 +
+ 6 files changed, 47 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b5fcae9e7..2f0153f61 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3702,6 +3702,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             {
+                 struct ggml_tensor * a = op->src[0];
+                 struct ggml_tensor * b = op->src[1];
++                if (a->type == GGML_TYPE_I8) { // only the shape, the weights are in src[5] (mmv-sparse.cu)
++                    return op->op == GGML_OP_MUL_MAT && op->src[5] != nullptr && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
++                }
+                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
+                     return false; // TODO this could in principle be implemented though currently there is no use case.
+                 }
+diff --git a/ggml/src/ggml-cuda/mmv-sparse.cu b/ggml/src/ggml-cuda/mmv-sparse.cu
+index df4da571a..5e11423c6 100644
+--- a/ggml/src/ggml-cuda/mmv-sparse.cu
++++ b/ggml/src/ggml-cuda/mmv-sparse.cu
+@@ -144,9 +144,10 @@ bool ggml_cuda_mul_mat_sparse(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const ggml_tensor * wt   = dst->src[5];
+     static const bool enabled = getenv("M10_SPARSE_FFN") == nullptr || atoi(getenv("M10_SPARSE_FFN")) != 0;
+     // M10_SPARSE_MM: the smallest number of columns for the packed kernel, 0 turns it off
+-    static const int min_many = getenv("M10_SPARSE_MM") ? atoi(getenv("M10_SPARSE_MM")) : 256;
+-    const bool many = min_many > 0 && src1->ne[1] > 8 && src1->ne[1] >= min_many && src0->ne[0] % mm_sparse_chunk == 0 && dst->nb[1] % 16 == 0;
+-    if (!enabled || wt == nullptr || (src1->ne[1] > 8 && !many) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++    static const int min_many = getenv("M10_SPARSE_MM") ? atoi(getenv("M10_SPARSE_MM")) : 9;
++    const bool only = src0->type == GGML_TYPE_I8; // src0 has no data of its own
++    const bool many = (only || min_many > 0) && src1->ne[1] > 8 && (only || src1->ne[1] >= min_many) && src0->ne[0] % mm_sparse_chunk == 0 && dst->nb[1] % 16 == 0;
++    if ((!enabled && !only) || wt == nullptr || (src1->ne[1] > 8 && !many) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+     GGML_ASSERT(src0->ne[0] % 32 == 0 && src0->ne[1] % 128 == 0 && ggml_nrows(src1) == src1->ne[1] && ggml_nrows(src0) == src0->ne[1]);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index a59c0ce7d..c43d838b2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1395,7 +1395,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+                 std::regex pattern(overrides->pattern);
+                 if (std::regex_search(tensor_name, pattern)) {
+-                    if (overrides->buft == ggml_backend_cpu_buffer_type()) {
++                    if (overrides->buft == ggml_backend_cpu_buffer_type() && !plain_cpu_overrides) {
+                         // when overriding to a CPU buffer, consider the extra buffer types
+                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                         if (use_mmap) {
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 4fce1ea67..0428aaaaf 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -135,6 +135,7 @@ struct llama_model_loader {
+     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
+     const llama_model_tensor_buft_override * tensor_buft_overrides;
++    bool plain_cpu_overrides = false; // overrides to the CPU keep the layout of the file (no extra buffer types)
+ 
+     gguf_context_ptr metadata_ptr;
+     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 2d49856ec..61640461f 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -93,6 +93,26 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+     }
+ 
++    // A CUDA device only reads the transposed copy of ffn_down (build_ffn_t), so the tensor itself stays in host memory (with mmap: the page
++    // cache). M10_FFN_HOST=0: keep it on the device
++    const auto on = [](const char * name) { const char * env = getenv(name); return !env || atoi(env) != 0; };
++    const bool ffn_host = on("M10_FFN_HOST") && on("M10_SPARSE_FFN");
++    const auto create_ffn_down = [&](int p, int il, int64_t n_in, int64_t n_out) {
++        ggml_backend_dev_t dev = dev_layer(p);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        const auto * user = ml->tensor_buft_overrides;
++        const bool host = ffn_host && (!user || !user->pattern) && reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && n_in % 128 == 0 && n_out % 128 == 0;
++        const llama_model_tensor_buft_override to_host[] = { { "ffn_down", ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
++        if (host) {
++            ml->tensor_buft_overrides = to_host;
++            ml->plain_cpu_overrides   = true;
++        }
++        ggml_tensor * t = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", p), {n_in, n_out}, 0);
++        ml->tensor_buft_overrides = user;
++        ml->plain_cpu_overrides   = false;
++        GGML_UNUSED(il);
++        return t;
++    };
+     const auto load_linear = [&](linear & l, llm_tensor role, int64_t in, int64_t out, int p = -1) {
+         l.weight = create_tensor(tn(role, "weight", p), {in, out}, 0);
+         l.bias = create_tensor(tn(role, "bias", p), {out}, 0);
+@@ -139,7 +159,7 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+         }
+         if (pattern[p] == '-') {
+             l.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", p), {n_embd, hparams.n_ff(il)}, 0);
+-            l.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", p), {hparams.n_ff(il), n_embd}, 0);
++            l.ffn_down = create_ffn_down(p, il, hparams.n_ff(il), n_embd);
+         } else if (pattern[p] == '*') {
+             create_tensor_qkv(l, p, n_embd, n_head*n_embd_head_k, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+             l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", p), {n_head*n_embd_head_k, n_embd}, 0);
+@@ -236,7 +256,7 @@ void llama_model_dory2::build_ffn_t() const {
+         if (!w || ffn_t.count(w)) {
+             continue;
+         }
+-        ggml_backend_buffer_type_t buft = w->buffer ? ggml_backend_buffer_get_type(w->buffer) : nullptr;
++        ggml_backend_buffer_type_t buft = l.ffn_up->buffer ? ggml_backend_buffer_get_type(l.ffn_up->buffer) : nullptr;
+         ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+         const int64_t n_in  = w->ne[0];
+         const int64_t n_out = w->ne[1];
+@@ -245,7 +265,7 @@ void llama_model_dory2::build_ffn_t() const {
+             continue;
+         }
+         const size_t row_size = GGML_PAD(n_out + n_out/16, 128);
+-        ggml_context * ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
++        ggml_context * ctx = ggml_init({ 2*ggml_tensor_overhead(), nullptr, true });
+         ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, row_size, n_in);
+         ggml_format_name(t, "%s_t", w->name);
+         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+@@ -289,6 +309,13 @@ void llama_model_dory2::build_ffn_t() const {
+         for (auto & th : threads) { th.join(); }
+         ggml_backend_tensor_set(t, out.data(), 0, out.size());
+         ffn_t[w] = t;
++        if (w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
++            // stands in for w in the graph: its shape, but no data of its own
++            ggml_tensor * p = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, n_in, n_out);
++            ggml_format_name(p, "%s_shape", w->name);
++            ggml_backend_tensor_alloc(buf, p, t->data);
++            ffn_shape[w] = p;
++        }
+         total += out.size();
+     }
+     if (total) {
+@@ -475,9 +502,13 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
+     }
+     switch (model.pattern[model.physical[il]]) {
+         case '-':
+-            cur = build_lora_mm(l.ffn_down, ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur))));
+-            if (loras->empty() && cur->op == GGML_OP_MUL_MAT) {
+-                cur->src[5] = model.get_ffn_t(l.ffn_down); // used by CUDA for few tokens, other backends ignore it
++            cur = ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur)));
++            if (ggml_tensor * ffn_t = loras->empty() ? model.get_ffn_t(l.ffn_down) : nullptr) {
++                const auto shape = model.ffn_shape.find(l.ffn_down);
++                cur = ggml_mul_mat(ctx0, shape != model.ffn_shape.end() ? shape->second : l.ffn_down, cur);
++                cur->src[5] = ffn_t; // read by CUDA only
++            } else {
++                cur = build_lora_mm(l.ffn_down, cur);
+             }
+             break;
+         case '*': {
+diff --git a/src/models/models.h b/src/models/models.h
+index 370839d73..16651d4ac 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -203,6 +203,7 @@ struct llama_model_dory2 : public llama_model_base {
+     // non-zero inputs only (M10_SPARSE_FFN=0: off). Layout: ggml-cuda/mmv-sparse.cuh
+     mutable std::once_flag ffn_t_once;
+     mutable std::map<const ggml_tensor *, ggml_tensor *> ffn_t; // ffn_down -> transposed
++    mutable std::map<const ggml_tensor *, ggml_tensor *> ffn_shape; // ffn_down in host memory -> src0 of the MUL_MAT on the device
+     mutable std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> ffn_t_bufs;
+     ggml_tensor * get_ffn_t(const ggml_tensor * w) const;
+     void build_ffn_t() const;
+-- 
+2.98.0
+

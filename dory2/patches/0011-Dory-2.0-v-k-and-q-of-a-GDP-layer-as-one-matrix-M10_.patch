@@ -1,0 +1,204 @@
+From aa4d46c758c696c51c2da166d406fe2a41df5bfc Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:01:43 -0600
+Subject: [PATCH 11/13] Dory 2.0: v, k and q of a GDP layer as one matrix
+ (M10_MERGE_VKQ=0: off), norms read k and q in place; Maxwell: MUL + ADD in
+ one kernel (M10_MULADD=0: off). mixB tg64 19.1 -> 19.9, pp2048 115.9 ->
+ 118.4, KLD unchanged
+
+---
+ ggml/src/ggml-cuda/fusion.cu | 58 +++++++++++++++++++++++++++++++++
+ src/models/dory2.cpp         | 62 ++++++++++++++++++++++++++++++------
+ src/models/models.h          |  4 +++
+ 3 files changed, 114 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 8c363a29d..429284eec 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2012,6 +2012,61 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
++// dst = x*m + c per element, m and c can be single rows
++static __global__ void ggml_cuda_mul_add_kernel(const float * x, const float * m, const float * c, float * dst, const int ne0, const int nrows,
++        const int sx, const int sm, const int sc, const int sd) {
++    const int row = blockIdx.y;
++    const int i0  = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i0 >= ne0/4) {
++        return;
++    }
++    const float4 a = ((const float4 *) (x + (int64_t) row*sx))[i0];
++    const float4 b = ((const float4 *) (m + (int64_t) row*sm))[i0];
++    const float4 d = ((const float4 *) (c + (int64_t) row*sc))[i0];
++    // rounded twice, as the two ops
++    ((float4 *) (dst + (int64_t) row*sd))[i0] = make_float4(
++        __fadd_rn(__fmul_rn(a.x, b.x), d.x), __fadd_rn(__fmul_rn(a.y, b.y), d.y), __fadd_rn(__fmul_rn(a.z, b.z), d.z), __fadd_rn(__fmul_rn(a.w, b.w), d.w));
++    GGML_UNUSED(nrows);
++}
++
++// MUL -> ADD of F32 rows, Maxwell only. M10_MULADD=0: off
++static int ggml_cuda_try_fuse_mul_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = getenv("M10_MULADD") == nullptr || atoi(getenv("M10_MULADD")) != 0;
++    if (!enabled || ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_PASCAL || i + 1 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * mul = cgraph->nodes[i];
++    ggml_tensor       * add = cgraph->nodes[i + 1];
++    if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || (add->src[0] != mul) == (add->src[1] != mul) || !ggml_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_ADD })) {
++        return 0;
++    }
++    const ggml_tensor * x = mul->src[0];
++    const ggml_tensor * m = mul->src[1];
++    const ggml_tensor * c = add->src[0] == mul ? add->src[1] : add->src[0];
++    if (!ggml_are_same_shape(mul, add) || add->ne[2] != 1 || add->ne[3] != 1 || add->ne[0] % 4 != 0) {
++        return 0;
++    }
++    for (const ggml_tensor * t : { x, m, c, (const ggml_tensor *) add }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[0] != add->ne[0] || (t->ne[1] != add->ne[1] && t->ne[1] != 1) ||
++                t->ne[2] != 1 || t->ne[3] != 1 || (uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0) {
++            return 0;
++        }
++        // in place is fine, any other overlap is not
++        if (t != add && ggml_cuda_tensors_overlap(t, add) && !(t->data == add->data && t->nb[1] == add->nb[1] && t->ne[1] == add->ne[1])) {
++            return 0;
++        }
++    }
++    const auto stride = [](const ggml_tensor * t) { return t->ne[1] == 1 ? 0 : (int) (t->nb[1]/sizeof(float)); };
++    const dim3 grid((add->ne[0]/4 + 255)/256, add->ne[1]);
++    if (add->ne[1] > 65535) {
++        return 0;
++    }
++    ggml_cuda_mul_add_kernel<<<grid, 256, 0, cuda_ctx->stream()>>>((const float *) x->data, (const float *) m->data, (const float *) c->data, (float *) add->data,
++        add->ne[0], add->ne[1], stride(x), stride(m), stride(c), stride(add));
++    CUDA_CHECK(cudaGetLastError());
++    return 1;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2062,6 +2117,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     }
+ 
+     if (node->op == GGML_OP_MUL) {
++        if (int n = ggml_cuda_try_fuse_mul_add(cuda_ctx, cgraph, i)) {
++            return n;
++        }
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             const int output_idx = i + match.node_count - 1;
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 61640461f..586e74d7a 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -164,9 +164,10 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+             create_tensor_qkv(l, p, n_embd, n_head*n_embd_head_k, hparams.n_embd_k_gqa(il), hparams.n_embd_v_gqa(il), 0);
+             l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", p), {n_head*n_embd_head_k, n_embd}, 0);
+         } else {
+-            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", p), {n_embd, key_dim}, 0);
+-            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", p), {n_embd, m*key_dim}, 0);
++            // in this order they are neighbours in the buffer, see merge_vkq
+             l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", p), {n_embd, m*value_dim}, 0);
++            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", p), {n_embd, m*key_dim}, 0);
++            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", p), {n_embd, key_dim}, 0);
+             l.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", p), {n_embd, value_dim}, 0);
+             l.ssm_alpha = create_tensor(tn(LLM_TENSOR_SSM_ALPHA, "weight", p), {n_embd, hv}, 0);
+             l.ssm_beta = create_tensor(tn(LLM_TENSOR_SSM_BETA, "weight", p), {n_embd, m*hv}, 0);
+@@ -185,6 +186,38 @@ ggml_tensor * llama_model_dory2::get_ffn_t(const ggml_tensor * w) const {
+     return it == ffn_t.end() ? nullptr : it->second;
+ }
+ 
++// v, k and q of a GDP layer have the same input and are concatenated afterwards. If the three matrices are neighbours of the same type, one
++// matrix over all their rows gives the concatenated result at once. M10_MERGE_VKQ=0: off
++ggml_tensor * llama_model_dory2::get_vkq(int il) const {
++    std::call_once(vkq_once, [&]() {
++        const char * env = getenv("M10_MERGE_VKQ");
++        if ((env && atoi(env) == 0) || no_alloc()) {
++            return;
++        }
++        constexpr int i_mark = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 2; // of pack_weights
++        for (const auto & l : layers) {
++            const ggml_tensor * v = l.wv, * k = l.wk, * q = l.wq;
++            if (!l.ssm_conv1d || !v || !k || !q || vkq.count(v) || !v->buffer || ggml_backend_buffer_is_host(v->buffer) ||
++                    v->type != k->type || v->type != q->type || v->buffer != k->buffer || v->buffer != q->buffer ||
++                    v->op_params[i_mark] != k->op_params[i_mark] || v->op_params[i_mark] != q->op_params[i_mark] ||
++                    (char *) v->data + ggml_nbytes(v) != (char *) k->data || (char *) k->data + ggml_nbytes(k) != (char *) q->data) {
++                continue;
++            }
++            ggml_context * ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
++            ggml_tensor * t = ggml_new_tensor_2d(ctx, v->type, v->ne[0], v->ne[1] + k->ne[1] + q->ne[1]);
++            ggml_format_name(t, "%s_vkq", v->name);
++            t->buffer = v->buffer;
++            t->data   = v->data;
++            t->op_params[i_mark] = v->op_params[i_mark];
++            vkq_ctxs.emplace_back(ctx);
++            vkq[v] = t;
++        }
++        LLAMA_LOG_INFO("%s: v, k and q merged in %zu layers\n", __func__, vkq.size());
++    });
++    const auto it = vkq.find(layers[il].wv);
++    return it == vkq.end() ? nullptr : it->second;
++}
++
+ // Reorder the blocks of the K-quant matrices in place, layout: ggml-cuda/mmv-packed.cu. M10_PACK=0: off
+ void llama_model_dory2::pack_weights() const {
+     const char * env = getenv("M10_PACK");
+@@ -541,11 +574,17 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
+     const int64_t cd = m*vd + (m + 1)*kd;
+     GGML_ASSERT(ubatch.equal_seqs() && nt*ns == n_tokens);
+ 
+-    auto * q = build_lora_mm(l.wq, cur);
+-    auto * k = build_lora_mm(l.wk, cur);
+-    auto * v = build_lora_mm(l.wv, cur);
++    ggml_tensor * q, * k, * v, * mixed;
++    model.get_ffn_t(nullptr); // reorders the weights the first time, before get_vkq
++    if (ggml_tensor * vkq = loras->empty() ? model.get_vkq(il) : nullptr) {
++        mixed = ggml_mul_mat(ctx0, vkq, cur);
++    } else {
++        q = build_lora_mm(l.wq, cur);
++        k = build_lora_mm(l.wk, cur);
++        v = build_lora_mm(l.wv, cur);
++        mixed = ggml_concat(ctx0, ggml_concat(ctx0, v, k, 0), q, 0);
++    }
+     auto * z = build_lora_mm(l.wqkv_gate, cur);
+-    auto * mixed = ggml_concat(ctx0, ggml_concat(ctx0, v, k, 0), q, 0);
+     mixed = ggml_reshape_3d(ctx0, mixed, cd, nt, ns);
+     auto * conv_all = inp->mctx->get_r_l(il);
+     auto * state_all = inp->mctx->get_s_l(il);
+@@ -557,10 +596,13 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
+                 dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv)));
+     };
+     v = ggml_reshape_4d(ctx0, section(vd, m, 0), sv, hv, m*nt, ns);
+-    k = ggml_reshape_4d(ctx0, section(kd, m, m*vd), sk, hk, m*nt, ns);
+-    q = ggml_reshape_4d(ctx0, section(kd, 1, m*(vd + kd)), sk, hk, nt, ns);
+-    k = build_gdn_l2_norm(ctx0, k, 1e-6f);
+-    q = build_gdn_l2_norm(ctx0, q, 1e-6f);
++    // the norm reads the rows of k and q where they are, its result is contiguous
++    const auto heads = [&](int64_t count, int64_t offset) {
++        const size_t es = ggml_element_size(conv);
++        return ggml_view_4d(ctx0, conv, sk, hk, count, nt*ns, sk*es, kd*es, conv->nb[1], offset*es);
++    };
++    k = ggml_reshape_4d(ctx0, build_gdn_l2_norm(ctx0, heads(m, m*vd), 1e-6f), sk, hk, m*nt, ns);
++    q = build_gdn_l2_norm(ctx0, heads(1, m*(vd + kd)), 1e-6f);
+     q = ggml_reshape_4d(ctx0, q, kd, 1, nt, ns);
+     q = ggml_reshape_4d(ctx0, ggml_repeat_4d(ctx0, q, kd, m, nt, ns), sk, hk, m*nt, ns);
+     const auto repeat_heads = [&](ggml_tensor * x) {
+diff --git a/src/models/models.h b/src/models/models.h
+index 16651d4ac..1abb073a8 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -208,6 +208,10 @@ struct llama_model_dory2 : public llama_model_base {
+     ggml_tensor * get_ffn_t(const ggml_tensor * w) const;
+     void build_ffn_t() const;
+     void pack_weights() const;
++    mutable std::once_flag vkq_once;
++    mutable std::map<const ggml_tensor *, ggml_tensor *> vkq; // wv -> v, k and q as one matrix
++    mutable std::vector<ggml_context_ptr> vkq_ctxs;
++    ggml_tensor * get_vkq(int il) const;
+     ~llama_model_dory2() override {
+         for (auto & b : ffn_t_bufs) { ggml_backend_buffer_free(b.second); ggml_free(b.first); }
+     }
+-- 
+2.98.0
+

@@ -4,6 +4,8 @@
 
 Qwen4-35B-A3B (UD-Q4_K_XL) split over the four GM107 dies of one M10 with llama.cpp's tensor split: every layer runs on all four dies at once, and the dies push their partial results straight into each other's VRAM. The patches are on llama.cpp `98c03e1`, and all runs use the open Rust driver ([../nvidia-rs/](../nvidia-rs/README.md)) at 1255 MHz.
 
+> A newer engine reads the same 19K prompt at 202 t/s (188 t/s with MTP): apply the patches in [../dory2/](../dory2/README.md) on top of these.
+
 ## Result
 
 One user, greedy, 32K context, K/V cache in q8_0. The long prompt is 18,899 tokens of llama.cpp source.

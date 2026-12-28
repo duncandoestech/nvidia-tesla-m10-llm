@@ -1,0 +1,92 @@
+# Dory: this engine, 2 loops
+final mixB 1           code     in     53  prefill    36.6  decode  19.70    878bee202f
+final mixB 1           prose    in     35  prefill    34.0  decode  19.60    25e489e1d5
+final mixB 1           read19k  in  19796  prefill   100.8  decode  16.18    7e9bc36cfd
+final mixB 2           code     in     53  prefill    16.9  decode  19.84    878bee202f
+final mixB 2           prose    in     35  prefill    34.3  decode  19.59    25e489e1d5
+final mixB 2           read19k  in  19796  prefill   100.8  decode  16.10    7e9bc36cfd
+final SB-Q4_K_XL       code     in     53  prefill    36.4  decode  18.03    2359c33cf1
+final SB-Q4_K_XL       prose    in     35  prefill    33.8  decode  17.92    7c7c19a264
+final SB-Q4_K_XL       read19k  in  19796  prefill   101.2  decode  14.96    a7860e2fe3
+# Dory: stock, 2 loops
+stock SB ub512 1       code     in     53  prefill    29.4  decode   7.91    738d0f6bb8
+stock SB ub512 1       prose    in     35  prefill    26.6  decode   7.91    9293734ef4
+stock SB ub512 1       read19k  in  19796  prefill    52.8  decode   6.73    a7860e2fe3
+stock SB ub512 2       code     in     53  prefill    28.9  decode   7.91    738d0f6bb8
+stock SB ub512 2       prose    in     35  prefill    26.6  decode   7.90    9293734ef4
+stock SB ub512 2       read19k  in  19796  prefill    52.8  decode   6.74    a7860e2fe3
+stock SB ub2048        code     in     53  prefill    29.4  decode   7.92    738d0f6bb8
+stock SB ub2048        prose    in     35  prefill    26.6  decode   7.91    9293734ef4
+stock SB ub2048        read19k  in  19796  prefill    47.2  decode   6.74    a7860e2fe3
+stock mixB 2 loops     code     in     53  prefill    29.1  decode   7.98    91c4b62192
+stock mixB 2 loops     prose    in     35  prefill    26.2  decode   7.98    ae7bb07f22
+stock mixB 2 loops     read19k  in  19796  prefill    52.7  decode   6.77    7e9bc36cfd
+# Dory: this engine, 4 loops
+final mixB 4 loops     code     in     53  prefill    22.6  decode  12.38    805859bed6
+final mixB 4 loops     prose    in     35  prefill    20.8  decode  12.27    1a4d0d1c11
+final mixB 4 loops     read19k  in  19796  prefill    61.3  decode  10.01    534460f795
+# Dory: perplexity, mixB, 10 x 4096
+loops 4
+[1]2.7706,[2]4.5706,[3]4.4844,[4]4.9484,[5]5.1032,[6]4.9906,[7]4.8720,[8]4.7569,[9]4.7362,[10]4.6435,
+10.14.897.800 I Final estimate: PPL = 4.6435 +/- 0.08276
+loops 2
+[1]2.8149,[2]4.6383,[3]4.5643,[4]5.0446,[5]5.2182,[6]5.1216,[7]4.9965,[8]4.8810,[9]4.8581,[10]4.7625,
+6.27.811.882 I Final estimate: PPL = 4.7625 +/- 0.08534
+# Dory: KLD vs BF16, mixB, 2 loops, ub 512 (10 chunks) and ub 8 (5 chunks)
+Mean    KLD:   0.012276 ±   0.000533
+Mean    KLD:   0.016069 ±   0.001001
+# Qwen4 on four dies: published = the 16 patches in qwen4/, new = this engine. The failed MTP2 run was fixed by patch 0013
+published 1            code     in     54  prefill    48.0  decode  20.19    3453fdd967
+published 1            prose    in     36  prefill    52.0  decode  20.11    69ed94be88
+published 1            read19k  in  18899  prefill   180.0  decode  18.63    674d845d70
+new 1                  code     in     54  prefill    51.9  decode  21.55    3453fdd967
+new 1                  prose    in     36  prefill    57.1  decode  21.64    69ed94be88
+new 1                  read19k  in  18899  prefill   201.9  decode  18.95    16334e7313
+published 2            code     in     54  prefill    52.3  decode  21.40    3453fdd967
+published 2            prose    in     36  prefill    57.5  decode  21.50    69ed94be88
+published 2            read19k  in  18899  prefill   192.5  decode  19.20    674d845d70
+new 2                  code     in     54  prefill    50.6  decode  21.49    3453fdd967
+new 2                  prose    in     36  prefill    58.1  decode  21.61    69ed94be88
+new 2                  read19k  in  18899  prefill   202.0  decode  19.30    16334e7313
+MTP2 published         code     in     54  prefill    30.2  decode  26.77  0.83  1f5620a8af
+MTP2 published         prose    in     36  prefill    50.7  decode  15.47  0.4  5502afe0dc
+MTP2 published         read19k  in  18899  prefill   177.2  decode  23.19  0.81  b611097ac5
+MTP2 new               code     in     54  prefill    29.7  decode  27.21  0.83  1f5620a8af
+MTP2 new               prose    in     36  prefill    50.4  decode  20.39  0.4  5502afe0dc
+MTP2 new FAILED
+ppl rc=0
+ppl63
+[1]3.7075,[2]4.1007,[3]4.0205,[4]3.7372,[5]3.4285,[6]3.4053,[7]3.2511,
+6.20.613.887 I Final estimate: PPL = 3.2511 +/- 0.04113
+ppl73
+[1]3.6975,[2]4.0853,[3]4.0078,[4]3.7302,[5]3.4230,[6]3.4019,[7]3.2478,
+6.18.611.880 I Final estimate: PPL = 3.2478 +/- 0.04107
+MTP2 new fixed 1       code     in     54  prefill    28.4  decode  26.11  0.83  1f5620a8af
+MTP2 new fixed 1       prose    in     36  prefill    47.7  decode  19.32  0.4  5502afe0dc
+MTP2 new fixed 1       read19k  in  18899  prefill   180.1  decode  23.67  0.77  3e9e49ae44
+MTP2 published         code     in     54  prefill    27.4  decode  25.47  0.83  1f5620a8af
+MTP2 published         prose    in     36  prefill    46.2  decode  18.56  0.4  5502afe0dc
+MTP2 published         read19k  in  18899  prefill   177.2  decode  23.71  0.81  b611097ac5
+MTP2 new fixed 2       code     in     54  prefill    29.3  decode  26.78  0.83  1f5620a8af
+MTP2 new fixed 2       prose    in     36  prefill    49.3  decode  20.22  0.4  5502afe0dc
+MTP2 new fixed 2       read19k  in  18899  prefill   187.7  decode  23.99  0.77  3e9e49ae44
+plain new fixed        code     in     54  prefill    51.3  decode  21.52    3453fdd967
+plain new fixed        prose    in     36  prefill    58.9  decode  18.92    69ed94be88
+plain new fixed        read19k  in  18899  prefill   202.1  decode  18.61    16334e7313
+plain 1                code     in     54  prefill    51.2  decode  21.55    3453fdd967
+plain 1                prose    in     36  prefill    58.7  decode  21.60    69ed94be88
+plain 1                read19k  in  18899  prefill   202.2  decode  19.33    16334e7313
+plain 2                code     in     54  prefill    51.8  decode  21.55    3453fdd967
+plain 2                prose    in     36  prefill    58.7  decode  21.59    69ed94be88
+plain 2                read19k  in  18899  prefill   202.0  decode  19.33    16334e7313
+MTP2 verbose           code     in     54  prefill    30.1  decode  27.25  0.83  1f5620a8af
+MTP2 verbose           prose    in     36  prefill    50.5  decode  20.38  0.4  5502afe0dc
+MTP2 verbose           read19k  in  18899  prefill   188.4  decode  24.21  0.77  3e9e49ae44
+fattn_gemm_use_small: 99 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 99 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 99 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 99 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 42 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 42 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 42 MiB free, attention uses small scratch buffers
+fattn_gemm_use_small: 42 MiB free, attention uses small scratch buffers

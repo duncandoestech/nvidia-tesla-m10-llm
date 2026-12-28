@@ -1,0 +1,257 @@
+From 296d0ceffefa20a8f2159cdc94909f5bd1ab19b3 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:42:48 -0600
+Subject: [PATCH 05/13] Dory 2.0: sparse ffn_down for up to 8 tokens from a
+ transposed 8 bit copy, about 89 % of the inputs are zero (M10_SPARSE_FFN=0:
+ off). SB-Q4_K_XL, 2 loops, 1 die: decode 12.6 -> 15.2
+
+---
+ ggml/src/ggml-cuda/mm.cu          |  5 ++
+ ggml/src/ggml-cuda/mmv-sparse.cu  | 65 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmv-sparse.cuh |  7 +++
+ src/models/dory2.cpp              | 84 +++++++++++++++++++++++++++++++
+ src/models/models.h               | 11 ++++
+ 5 files changed, 172 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/mmv-sparse.cu
+ create mode 100644 ggml/src/ggml-cuda/mmv-sparse.cuh
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ff1e6bd63..f1c3ef85a 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1,3 +1,4 @@
++#include "mmv-sparse.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "mm.cuh"
+@@ -469,6 +470,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    if (dst->src[5] != nullptr && ggml_cuda_mul_mat_sparse(ctx, dst)) {
++        return false;
++    }
++
+     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+         (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+diff --git a/ggml/src/ggml-cuda/mmv-sparse.cu b/ggml/src/ggml-cuda/mmv-sparse.cu
+new file mode 100644
+index 000000000..d62fa7081
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmv-sparse.cu
+@@ -0,0 +1,65 @@
++#include "mmv-sparse.cuh"
++#include "common-math.cuh"
++
++// One block computes 128 outputs of one column, 4 per lane. Each warp takes every num_warps-th group of 32 inputs and adds up the rows of
++// the non-zero ones, so the order of the additions does not depend on the run. The partial sums of the warps are added at the end.
++constexpr int mmv_sparse_warps = 16;
++
++static __global__ void __launch_bounds__(32*mmv_sparse_warps) mmv_sparse_kernel(
++        const char * __restrict__ wt, const size_t row_size, const float * __restrict__ x, const size_t s11,
++        float * __restrict__ y, const size_t s1, const int ne00, const int ne01) {
++    __shared__ float partial[mmv_sparse_warps][128];
++
++    const int lane = threadIdx.x % 32;
++    const int warp = threadIdx.x / 32;
++    const int c    = blockIdx.x;
++    x += blockIdx.y*s11;
++
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int g = warp; g < ne00/32; g += mmv_sparse_warps) {
++        const float xv   = x[g*32 + lane];
++        uint32_t    mask = __ballot_sync(0xFFFFFFFF, xv != 0.0f);
++        while (mask) {
++            const int b = __ffs(mask) - 1;
++            mask &= mask - 1;
++            const char * row = wt + (int64_t) (g*32 + b)*row_size;
++            const int    q   = *(const int *) (row + c*128 + lane*4);
++            const float  d   = __half2float(*(const __half *) (row + ne01 + (c*4 + lane/8)*2)) * __shfl_sync(0xFFFFFFFF, xv, b);
++            acc[0] += d*(float) (int8_t) (q);
++            acc[1] += d*(float) (int8_t) (q >> 8);
++            acc[2] += d*(float) (int8_t) (q >> 16);
++            acc[3] += d*(float) (q >> 24);
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        partial[warp][lane*4 + k] = acc[k];
++    }
++    __syncthreads();
++    if (threadIdx.x < 128) {
++        float sum = 0.0f;
++#pragma unroll
++        for (int w = 0; w < mmv_sparse_warps; ++w) {
++            sum += partial[w][threadIdx.x];
++        }
++        y[blockIdx.y*s1 + c*128 + threadIdx.x] = sum;
++    }
++}
++
++bool ggml_cuda_mul_mat_sparse(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const ggml_tensor * wt   = dst->src[5];
++    static const bool enabled = getenv("M10_SPARSE_FFN") == nullptr || atoi(getenv("M10_SPARSE_FFN")) != 0;
++    if (!enabled || wt == nullptr || src1->ne[1] > 8 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    GGML_ASSERT(src0->ne[0] % 32 == 0 && src0->ne[1] % 128 == 0 && ggml_nrows(src1) == src1->ne[1] && ggml_nrows(src0) == src0->ne[1]);
++    GGML_ASSERT(wt->type == GGML_TYPE_I8 && wt->ne[1] == src0->ne[0] && wt->ne[0] >= src0->ne[1] + src0->ne[1]/16 && wt->nb[1] % 128 == 0);
++    GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
++    const dim3 grid(src0->ne[1]/128, src1->ne[1]);
++    mmv_sparse_kernel<<<grid, 32*mmv_sparse_warps, 0, ctx.stream()>>>((const char *) wt->data, wt->nb[1], (const float *) src1->data,
++        src1->nb[1]/sizeof(float), (float *) dst->data, dst->nb[1]/sizeof(float), src0->ne[0], src0->ne[1]);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/mmv-sparse.cuh b/ggml/src/ggml-cuda/mmv-sparse.cuh
+new file mode 100644
+index 000000000..d0463603a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmv-sparse.cuh
+@@ -0,0 +1,7 @@
++#pragma once
++#include "common-context.cuh"
++
++// MUL_MAT with a mostly zero src1 (after a ReLU) and few columns. src[5] holds src0 transposed, see GGML_CUDA_MMV_SPARSE_ROW:
++// only the rows that belong to non-zero inputs are read.
++// Row j (input j) of src[5]: ne01 int8 values, then ne01/32 fp16 scales (as Q8_0), padded to a multiple of 128 bytes.
++bool ggml_cuda_mul_mat_sparse(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 12bc2d04c..400ac9e7b 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -1,8 +1,11 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <atomic>
++#include <cstring>
+ #include <limits>
+ #include <stdexcept>
++#include <thread>
+ 
+ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
+@@ -156,6 +159,84 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
+     }
+ }
+ 
++ggml_tensor * llama_model_dory2::get_ffn_t(const ggml_tensor * w) const {
++    std::call_once(ffn_t_once, [&]() { build_ffn_t(); });
++    const auto it = ffn_t.find(w);
++    return it == ffn_t.end() ? nullptr : it->second;
++}
++
++void llama_model_dory2::build_ffn_t() const {
++    const char * env = getenv("M10_SPARSE_FFN");
++    if ((env && atoi(env) == 0) || no_alloc()) {
++        return;
++    }
++    const int64_t t0 = ggml_time_us();
++    size_t total = 0;
++    for (const auto & l : layers) {
++        const ggml_tensor * w = l.ffn_down;
++        if (!w || ffn_t.count(w)) {
++            continue;
++        }
++        ggml_backend_buffer_type_t buft = w->buffer ? ggml_backend_buffer_get_type(w->buffer) : nullptr;
++        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
++        const int64_t n_in  = w->ne[0];
++        const int64_t n_out = w->ne[1];
++        if (!dev || !ggml_backend_dev_backend_reg(dev) || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0 ||
++                n_in % 32 != 0 || n_out % 128 != 0 || (!ggml_is_quantized(w->type) && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16)) {
++            continue;
++        }
++        const size_t row_size = GGML_PAD(n_out + n_out/16, 128);
++        ggml_context * ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
++        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, row_size, n_in);
++        ggml_format_name(t, "%s_t", w->name);
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++        if (!buf) {
++            LLAMA_LOG_WARN("%s: no memory for the transposed %s, the rest runs as usual\n", __func__, w->name);
++            ggml_free(ctx);
++            break;
++        }
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ffn_t_bufs.push_back({ ctx, buf });
++
++        std::vector<uint8_t> src(ggml_nbytes(w));
++        ggml_backend_tensor_get(w, src.data(), 0, src.size());
++        std::vector<uint8_t> out(ggml_nbytes(t), 0);
++        const auto to_float = ggml_get_type_traits(w->type)->to_float;
++        const size_t src_row = ggml_row_size(w->type, n_in);
++        // 32 outputs share a scale: each piece of work is 32 rows of w
++        std::atomic<int64_t> next { 0 };
++        const auto work = [&]() {
++            std::vector<float> f(32*n_in);
++            for (int64_t b; (b = next.fetch_add(1)) < n_out/32; ) {
++                for (int64_t i = 0; i < 32; ++i) {
++                    to_float(src.data() + (32*b + i)*src_row, f.data() + i*n_in, n_in);
++                }
++                for (int64_t j = 0; j < n_in; ++j) {
++                    float amax = 0.0f;
++                    for (int64_t i = 0; i < 32; ++i) { amax = std::max(amax, fabsf(f[i*n_in + j])); }
++                    const ggml_fp16_t d16 = ggml_fp32_to_fp16(amax/127.0f);
++                    const float d  = ggml_fp16_to_fp32(d16);
++                    const float id = d > 0.0f ? 1.0f/d : 0.0f;
++                    uint8_t * row = out.data() + j*row_size;
++                    for (int64_t i = 0; i < 32; ++i) {
++                        row[32*b + i] = (uint8_t) (int8_t) std::max(-127.0f, std::min(127.0f, roundf(f[i*n_in + j]*id)));
++                    }
++                    memcpy(row + n_out + 2*b, &d16, 2);
++                }
++            }
++        };
++        std::vector<std::thread> threads;
++        for (unsigned i = 0; i < std::max(1u, std::min(8u, std::thread::hardware_concurrency())); ++i) { threads.emplace_back(work); }
++        for (auto & th : threads) { th.join(); }
++        ggml_backend_tensor_set(t, out.data(), 0, out.size());
++        ffn_t[w] = t;
++        total += out.size();
++    }
++    if (total) {
++        LLAMA_LOG_INFO("%s: transposed ffn_down of %zu layers: %.0f MiB, %.1f s\n", __func__, ffn_t.size(), total/1024.0/1024.0, (ggml_time_us() - t0)/1e6);
++    }
++}
++
+ const llama_model_dory2::loop_const * llama_model_dory2::get_consts() const {
+     std::call_once(consts_once, [&]() {
+         const char * env = getenv("M10_LOOP_CONST");
+@@ -336,6 +417,9 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
+     switch (model.pattern[model.physical[il]]) {
+         case '-':
+             cur = build_lora_mm(l.ffn_down, ggml_sqr(ctx0, ggml_relu(ctx0, build_lora_mm(l.ffn_up, cur))));
++            if (loras->empty() && cur->op == GGML_OP_MUL_MAT) {
++                cur->src[5] = model.get_ffn_t(l.ffn_down); // used by CUDA for few tokens, other backends ignore it
++            }
+             break;
+         case '*': {
+             auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(), hparams.n_head(il), hparams.n_head_kv(il), il);
+diff --git a/src/models/models.h b/src/models/models.h
+index ae57ed9b0..851e1e29c 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -199,6 +199,17 @@ struct llama_model_dory2 : public llama_model_base {
+     mutable std::unique_ptr<loop_const> consts;
+     const loop_const * get_consts() const; // nullptr: compute it in the graph
+ 
++    // The squared ReLU leaves about 90 % zeros. For CUDA keep ffn_down transposed as well (8 bit), then a decode step reads the rows of the
++    // non-zero inputs only (M10_SPARSE_FFN=0: off). Layout: ggml-cuda/mmv-sparse.cuh
++    mutable std::once_flag ffn_t_once;
++    mutable std::map<const ggml_tensor *, ggml_tensor *> ffn_t; // ffn_down -> transposed
++    mutable std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> ffn_t_bufs;
++    ggml_tensor * get_ffn_t(const ggml_tensor * w) const;
++    void build_ffn_t() const;
++    ~llama_model_dory2() override {
++        for (auto & b : ffn_t_bufs) { ggml_backend_buffer_free(b.second); ggml_free(b.first); }
++    }
++
+     uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
+     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
+     bool input_mixing = false;
+-- 
+2.98.0
+

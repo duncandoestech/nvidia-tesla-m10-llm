@@ -11,7 +11,8 @@ The M10 is one board with four GM107 Maxwell GPUs, each with 8 GB and ~83 GB/s, 
 | Qwen3.5-2B Q4_0 (Q4_0 output head) | 23.4 t/s | **41.2 t/s** |
 | Llama-2-7B Q4_0 (community reference) | 8.1 t/s | **13.4 t/s**, **15.1 t/s** with CUDA graphs |
 | Qwen3.6-35B-A3B Q4_K_XL, all 4 GPUs | 11.1 t/s | **15.8 t/s**, **17.7 t/s** with MTP |
-| Qwen4-35B-A3B Q4_K_XL, all 4 GPUs, open driver ([qwen4/](qwen4/README.md)) | not measured | **21.4 t/s**, **27.2 t/s** with MTP; prefill **192 t/s** |
+| Dory 2.0 4B, 2 of 4 loops, open driver ([dory2/](dory2/README.md)) | 8.0 t/s; prefill 53 t/s | **19.8 t/s**; prefill **101 t/s** |
+| Qwen4-35B-A3B Q4_K_XL, all 4 GPUs, open driver ([qwen4/](qwen4/README.md)) | not measured | **21.6 t/s**, **27.3 t/s** with MTP; prefill **202 t/s** |
 | Qwen3.8-27B Q5_K_XL dense, all 4 GPUs, `-sm tensor` | | 6.65 t/s |
 | Four independent Qwen3.5-2B copies (one per GPU) | | ~150 t/s total |
 
@@ -46,7 +47,9 @@ The patch is [patches/m10-mmvq-tunables.patch](patches/m10-mmvq-tunables.patch) 
 
 - **[qwen4/](qwen4/README.md):** Qwen4-35B-A3B split over the four dies with patched llama.cpp and
   direct die-to-die transfers: prefill 192.5 t/s (19k-token prompt) | decode 21.4 t/s on code,
-  27.2 t/s with MTP drafts.
+  27.2 t/s with MTP drafts. The newer engine in [dory2/](dory2/README.md) raises prefill to 202 t/s.
+- **[dory2/](dory2/README.md):** Dory 2.0 4B on a single die, 2.5x the stock decode speed: prefill 100.8 t/s
+  (19.8k-token prompt) | decode 19.8 t/s, with the model set to 2 of its 4 loops.
 
 ## Four GPUs, four jobs
 
@@ -74,6 +77,7 @@ A larger agent ([Hermes Agent](https://github.com/NousResearch/hermes-agent) on 
 - `nvidia-rs/`: the open Rust driver on the M10 (results, monitoring and governor tools)
 - `inkling/`: Inkling 2 Mini on four dies
 - `qwen4/`: Qwen4-35B-A3B on four dies (patches, results, benchmark scripts)
+- `dory2/`: Dory 2.0 4B on one die (patches, results, benchmark scripts), also a faster engine for Qwen4
 
 ## Reproducing
 

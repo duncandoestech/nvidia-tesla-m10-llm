@@ -1,0 +1,364 @@
+From 7e53516c2345ff85340e2fea7962ddd6f9d6e8ba Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:45:08 -0600
+Subject: [PATCH 12/13] Maxwell: Q8_0 with few long rows as two GEMMs
+ (M10_GEMM_ROWS=0: off), Qwen4 4 GPUs pp2048 214.5 -> 217.2; reordered weights
+ for any model incl. Q8_0 (M10_PACK_AUTO=1, off by default: no gain in whole
+ runs)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu   |   2 +
+ ggml/src/ggml-cuda/mm.cu          |  30 +++++
+ ggml/src/ggml-cuda/mmv-packed.cu  | 191 +++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmv-packed.cuh |   8 +-
+ tests/test-backend-ops.cpp        |   5 +
+ 5 files changed, 231 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2f0153f61..978c85b35 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,3 +1,4 @@
++#include "ggml-cuda/mmv-packed.cuh"
+ #include "ggml-cuda.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+@@ -2998,6 +2999,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    ggml_cuda_pack_graph_weights(*cuda_ctx, cgraph);
+ 
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 4bff36481..17301f0bf 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -120,6 +120,32 @@ static bool ggml_cuda_mul_mat_cublas_panels(ggml_backend_cuda_context & ctx, con
+     return true;
+ }
+ 
++// Maxwell: a few long Q8_0 rows (8192 x 260 for Qwen4 on 4 GPUs) with many columns. cuBLAS needs 1.5x as long for 260 rows as for 256, so the
++// rows after the last multiple of 64 get their own GEMM. M10_GEMM_ROWS=0: off
++static bool ggml_cuda_mul_mat_cublas_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    static const bool enabled = getenv("M10_GEMM_ROWS") == nullptr || atoi(getenv("M10_GEMM_ROWS")) != 0;
++    const int64_t m = src0->ne[1];
++    const int64_t n = src1->ne[1];
++    const int64_t k = src0->ne[0];
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_PASCAL || src0->type != GGML_TYPE_Q8_0 || k < 4096 || m < 128 || m > 1024 ||
++            m % 64 == 0 || n < 256 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_get_src_scale(dst, 0) != nullptr ||
++            ggml_nrows(src0) != m || ggml_nrows(src1) != n || !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
++        return false;
++    }
++    ggml_cuda_pool_alloc<float> a(ctx.pool(), k*m);
++    const auto to_f32 = ggml_get_to_fp32_cuda(src0->type);
++    GGML_ASSERT(to_f32 != nullptr);
++    to_f32(src0->data, a.get(), k*m, ctx.stream());
++    const float one  = 1.0f;
++    const float zero = 0.0f;
++    const int64_t m0 = m/64*64;
++    for (int64_t i = 0; i < m; i += m0) {
++        CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, i == 0 ? m0 : m - m0, n, k, &one, a.get() + i*k, k,
++            (const float *) src1->data, src1->nb[1]/sizeof(float), &zero, (float *) dst->data + i, dst->nb[1]/sizeof(float)));
++    }
++    return true;
++}
++
+ // returns true if the GEMM applied the weight scale of dst
+ template<ggml_type compute_type>
+ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -480,6 +506,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_packed(ctx, src0, src1, dst);
+         return false;
+     }
++    if (ggml_cuda_mul_mat_cublas_rows(ctx, src0, src1, dst)) {
++        return false;
++    }
+ 
+     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+@@ -599,6 +628,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+ 
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
+ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_ASSERT(!ggml_cuda_is_packed(dst->src[0]));
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const ggml_tensor * ids  = dst->src[2];
+diff --git a/ggml/src/ggml-cuda/mmv-packed.cu b/ggml/src/ggml-cuda/mmv-packed.cu
+index da59b5159..08d1f57a9 100644
+--- a/ggml/src/ggml-cuda/mmv-packed.cu
++++ b/ggml/src/ggml-cuda/mmv-packed.cu
+@@ -1,6 +1,12 @@
+ #include "mmv-packed.cuh"
+ #include "common-math.cuh"
+ #include "quantize.cuh"
++#include "ggml-impl.h"
++
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
+ #include "fusion.cuh"
+ 
+ // Weights in tiles of 32 rows: the 16 byte pieces of the blocks of 32 rows lie side by side, so one 16 byte load per lane is one consecutive
+@@ -195,6 +201,76 @@ static __global__ void mmv_packed_unpack_kernel(const char * __restrict__ w, flo
+     }
+ }
+ 
++// Q8_0: a super-block is one block of 32 weights: 2 pieces of 16 int8 per row, then the scales. The last tile can have less than 32 rows,
++// then the pieces of all its blocks come first and the scales of all blocks after them: 34 bytes times the rows of a block would not be aligned.
++template <int max_ne0>
++static __global__ void mmv_packed_q8_kernel(const char * __restrict__ w, const block_q8_1 * __restrict__ x, const int stride_x,
++        float * __restrict__ y, const int64_t stride_y, const int ne00, const int ne01) {
++    __shared__ uint4 xq[max_ne0/16];
++    __shared__ float xd[max_ne0/32];
++    const int lane = threadIdx.x % 32;
++    const int nw   = blockDim.x/32;
++    const int tile = blockIdx.x*nw + threadIdx.x/32;
++    x += (int64_t) blockIdx.y*stride_x;
++    for (int b = threadIdx.x/8; b < ne00/32; b += blockDim.x/8) {
++        ((int *) xq)[b*8 + threadIdx.x % 8] = ((const int *) x[b].qs)[threadIdx.x % 8];
++        if (threadIdx.x % 8 == 0) {
++            xd[b] = __low2float(x[b].ds);
++        }
++    }
++    __syncthreads();
++    const int nr = min(32, ne01 - tile*32);
++    if (lane >= nr) {
++        return;
++    }
++    const char * p  = w + (int64_t) tile*(ne00/32)*(32*34);
++    const char * ps = p + (nr == 32 ? 32*32 : (ne00/32)*nr*32);
++    const int step  = nr == 32 ? 32*34 : nr*32;
++    const int steps = nr == 32 ? 32*34 : nr*2;
++    float acc = 0.0f;
++    // two blocks at a time, their loads are issued together
++    int b = 0;
++    for (; b + 2 <= ne00/32; b += 2, p += 2*step, ps += 2*steps) {
++        const uint4 a0 = ((const uint4 *) p)[lane];
++        const uint4 a1 = ((const uint4 *) p)[nr + lane];
++        const float da = __half2float(((const __half *) ps)[lane]);
++        const uint4 b0 = ((const uint4 *) (p + step))[lane];
++        const uint4 b1 = ((const uint4 *) (p + step))[nr + lane];
++        const float db = __half2float(((const __half *) (ps + steps))[lane]);
++        const int sa = mmv_packed_dot(mmv_packed_dot(0, a0, xq[2*b + 0]), a1, xq[2*b + 1]);
++        const int sb = mmv_packed_dot(mmv_packed_dot(0, b0, xq[2*b + 2]), b1, xq[2*b + 3]);
++        acc += da*xd[b]*(float) sa + db*xd[b + 1]*(float) sb;
++    }
++    y[blockIdx.y*stride_y + tile*32 + lane] = acc;
++}
++
++// one block per tile and 256 weights (8 warps), column-major like mmv_packed_unpack_kernel. y starts at the row of the first tile
++static __global__ void mmv_packed_q8_unpack_kernel(const char * __restrict__ w, float * __restrict__ y, const int ne00, const int64_t ld, const int nrows) {
++    const int lane = threadIdx.x % 32;
++    const int g    = blockIdx.x*8 + threadIdx.x/32;
++    const int tile = blockIdx.y;
++    const int nr   = min(32, nrows - tile*32);
++    if (lane >= nr || g >= ne00/32) {
++        return;
++    }
++    const char * p  = w + (int64_t) tile*(ne00/32)*(32*34);
++    const char * ps = nr == 32 ? p + g*32*34 + 32*32 : p + (ne00/32)*nr*32 + g*nr*2;
++    p += nr == 32 ? g*32*34 : g*nr*32;
++    const float d = __half2float(((const __half *) ps)[lane]);
++    y += (int64_t) g*32*ld + tile*32 + lane;
++    for (int i = 0; i < 2; ++i) {
++        const uint4 v = ((const uint4 *) p)[i*nr + lane];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t t = k == 0 ? v.x : k == 1 ? v.y : k == 2 ? v.z : v.w;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                y[(16*i + 4*k + c)*ld] = d*(float) (int8_t) (t >> 8*c);
++            }
++        }
++    }
++}
++
+ template <int bits>
+ static void mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     const int64_t ne00 = src0->ne[0];
+@@ -216,8 +292,13 @@ static void mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         const int tiles = ne01/mmv_packed_rows;
+         const int warps = tiles % 8 == 0 && tiles >= 256 ? 8 : tiles % 4 == 0 ? 4 : 1;
+         const dim3 grid(tiles/warps, ne11);
++        if constexpr (bits == 8) {
++            const auto kernel = ne00 <= 2048 ? mmv_packed_q8_kernel<2048> : mmv_packed_q8_kernel<12288>;
++            kernel<<<grid, 32*warps, 0, stream>>>(w, x, ne00/QK8_1, (float *) dst->data, dst->nb[1]/sizeof(float), ne00, ne01);
++        } else {
+         const auto kernel = ne00 <= 3072 ? mmv_packed_kernel<bits, 3072> : mmv_packed_kernel<bits, 12288>;
+         kernel<<<grid, 32*warps, 0, stream>>>(w, x, ne00/QK8_1, (float *) dst->data, dst->nb[1]/sizeof(float), ne00);
++        }
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+@@ -229,8 +310,12 @@ static void mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     const float zero = 0.0f;
+     for (int64_t i0 = 0; i0 < ne01; i0 += panel) {
+         const int64_t n = std::min(panel, ne01 - i0);
+-        const dim3 grid(ne00/256, n/mmv_packed_rows);
++        const dim3 grid((ne00 + 255)/256, n/mmv_packed_rows);
++        if constexpr (bits == 8) {
++            mmv_packed_q8_unpack_kernel<<<grid, 256, 0, stream>>>(w + i0*(ne00/32)*34, a.get(), ne00, n, n);
++        } else {
+         mmv_packed_unpack_kernel<bits><<<grid, 256, 0, stream>>>(w + i0/mmv_packed_rows*(ne00/256)*mmv_packed_traits<bits>::stride, a.get(), ne00, n);
++        }
+         CUDA_CHECK(cudaGetLastError());
+         CUBLAS_CHECK(cublasSgemm(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, n, ne11, ne00, &one, a.get(), n,
+             (const float *) src1->data, src1->nb[1]/sizeof(float), &zero, (float *) dst->data + i0, dst->nb[1]/sizeof(float)));
+@@ -238,13 +323,115 @@ static void mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ }
+ 
+ void ggml_cuda_mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+-    GGML_ASSERT(src0->ne[0] % 256 == 0 && src0->ne[0] <= 12288 && src0->ne[1] % mmv_packed_rows == 0 && ggml_nrows(src0) == src0->ne[1]);
++    GGML_ASSERT(src0->ne[0] % (src0->type == GGML_TYPE_Q8_0 ? 64 : 256) == 0 && src0->ne[0] <= 12288 && src0->ne[1] % mmv_packed_rows == 0 && ggml_nrows(src0) == src0->ne[1]);
+     GGML_ASSERT(ggml_nrows(src1) == src1->ne[1] && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) && ggml_get_src_scale(dst, 0) == nullptr);
+     switch (src0->type) {
+         case GGML_TYPE_Q4_K: mul_mat_packed<4>(ctx, src0, src1, dst); break;
+         case GGML_TYPE_Q5_K: mul_mat_packed<5>(ctx, src0, src1, dst); break;
+         case GGML_TYPE_Q6_K: mul_mat_packed<6>(ctx, src0, src1, dst); break;
++        case GGML_TYPE_Q8_0: mul_mat_packed<8>(ctx, src0, src1, dst); break;
+         default: GGML_ABORT("fatal error");
+     }
+ }
++
++static std::mutex g_packed_mutex;
++static std::unordered_map<const void *, size_t> g_packed; // data -> size, reordered by ggml_cuda_pack_graph_weights
++
++bool ggml_cuda_is_packed(const ggml_tensor * t) {
++    if (t->op != GGML_OP_NONE || !ggml_is_quantized(t->type)) {
++        return false;
++    }
++    if (t->op_params[ggml_cuda_packed_param] == ggml_cuda_packed_mark) {
++        return true;
++    }
++    std::lock_guard<std::mutex> lock(g_packed_mutex);
++    const auto it = g_packed.find(t->data);
++    return it != g_packed.end() && it->second == ggml_nbytes(t);
++}
++
++static bool ggml_cuda_can_pack(const ggml_tensor * t, const ggml_tensor * mm) {
++    const bool q8 = t->type == GGML_TYPE_Q8_0;
++    if (!q8 && t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q5_K && t->type != GGML_TYPE_Q6_K) {
++        return false;
++    }
++    // a warp has 32 rows: few long rows run better on the plain layout
++    return t->op == GGML_OP_NONE && t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !t->view_src &&
++        ggml_is_contiguous(t) && ggml_nrows(t) == t->ne[1] && t->ne[0] % (q8 ? 64 : 256) == 0 && t->ne[0] <= 12288 && t->ne[1] % 32 == 0 &&
++        t->ne[1] >= 512 && t->ne[1] >= t->ne[0]/4 && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
++        ggml_nrows(mm->src[1]) == mm->src[1]->ne[1] && mm->src[1]->nb[0] == sizeof(float) && ggml_get_src_scale(mm, 0) == nullptr && mm->src[5] == nullptr;
++}
++
++void ggml_cuda_pack_graph_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
++    static const bool enabled = getenv("M10_PACK_AUTO") != nullptr && atoi(getenv("M10_PACK_AUTO")) != 0;
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_PASCAL) {
++        return;
++    }
++    std::vector<const ggml_tensor *> todo;
++    std::unordered_set<const void *> seen;
++    std::unordered_set<const void *> other; // read by something else than a MUL_MAT that takes the reordered layout
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * n = cgraph->nodes[i];
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            const ggml_tensor * t = n->src[j];
++            if (!t) {
++                continue;
++            }
++            const ggml_tensor * base = t->view_src ? t->view_src : t;
++            if (!ggml_is_quantized(base->type) || !base->data) {
++                continue;
++            }
++            if (n->op == GGML_OP_MUL_MAT && j == 0 && t == base && ggml_cuda_can_pack(t, n)) {
++                if (!ggml_cuda_is_packed(t) && seen.insert(t->data).second) {
++                    todo.push_back(t);
++                }
++            } else {
++                other.insert(base->data);
++            }
++        }
++    }
++    {
++        std::lock_guard<std::mutex> lock(g_packed_mutex);
++        for (const void * p : other) {
++            GGML_ASSERT(g_packed.count(p) == 0 && "a reordered weight is read by another op, run with M10_PACK_AUTO=0");
++        }
++    }
++    size_t total = 0;
++    std::vector<uint8_t> src, out;
++    for (const ggml_tensor * t : todo) {
++        if (other.count(t->data)) {
++            continue;
++        }
++        const size_t  size   = ggml_nbytes(t);
++        const size_t  block  = ggml_type_size(t->type);
++        const int64_t nb     = t->ne[0]/ggml_blck_size(t->type);
++        const size_t  pieces = block/16;
++        const size_t  rest   = block % 16;                                 // the scale: Q6_K at the end of a block, Q8_0 at the start
++        const size_t  first  = t->type == GGML_TYPE_Q8_0 ? rest : 0;       // start of the pieces
++        const size_t  scale  = t->type == GGML_TYPE_Q8_0 ? 0 : pieces*16;
++        src.resize(size);
++        out.resize(size);
++        CUDA_CHECK(cudaMemcpy(src.data(), t->data, size, cudaMemcpyDeviceToHost));
++        for (int64_t tile = 0; tile < t->ne[1]/32; ++tile) {
++            for (int64_t b = 0; b < nb; ++b) {
++                uint8_t * o = out.data() + (tile*nb + b)*32*block;
++                for (int64_t i = 0; i < 32; ++i) {
++                    const uint8_t * s = src.data() + ((32*tile + i)*nb + b)*block;
++                    for (size_t k = 0; k < pieces; ++k) {
++                        memcpy(o + k*512 + i*16, s + first + k*16, 16);
++                    }
++                    if (rest) {
++                        memcpy(o + pieces*512 + i*rest, s + scale, rest);
++                    }
++                }
++            }
++        }
++        CUDA_CHECK(cudaMemcpy(t->data, out.data(), size, cudaMemcpyHostToDevice));
++        std::lock_guard<std::mutex> lock(g_packed_mutex);
++        g_packed[t->data] = size;
++        total += size;
++    }
++    if (total) {
++        GGML_LOG_INFO("%s: device %d: reordered %zu weights, %.0f MiB\n", __func__, ctx.device, todo.size(), total/1048576.0);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/mmv-packed.cuh b/ggml/src/ggml-cuda/mmv-packed.cuh
+index 31df7c16f..17fdf72d1 100644
+--- a/ggml/src/ggml-cuda/mmv-packed.cuh
++++ b/ggml/src/ggml-cuda/mmv-packed.cuh
+@@ -6,8 +6,10 @@
+ constexpr int     ggml_cuda_packed_param = GGML_MAX_OP_PARAMS/sizeof(int32_t) - 2;
+ constexpr int32_t ggml_cuda_packed_mark  = 0x33324B50;
+ 
+-static inline bool ggml_cuda_is_packed(const ggml_tensor * t) {
+-    return t->op == GGML_OP_NONE && t->op_params[ggml_cuda_packed_param] == ggml_cuda_packed_mark;
+-}
++// marked by the model or reordered by ggml_cuda_pack_graph_weights
++bool ggml_cuda_is_packed(const ggml_tensor * t);
++
++// Maxwell: before a graph runs, reorder the weights that only its MUL_MATs read (once per weight). Off by default, M10_PACK_AUTO=1: on (no gain in whole runs so far)
++void ggml_cuda_pack_graph_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+ 
+ void ggml_cuda_mul_mat_packed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e4c58ce2f..24fc82d38 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17474,6 +17474,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 1024, 300, false, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
+     }
+ 
++    // rows after the last multiple of 64 on their own on Maxwell
++    for (int64_t m : {130, 260, 256}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1024, 8192, {1, 1}, {1, 1}));
++    }
++
+     // wide src0, unpacked in panels on Maxwell
+     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+         for (int64_t n : {32, 100, 512}) {
+-- 
+2.98.0
+
