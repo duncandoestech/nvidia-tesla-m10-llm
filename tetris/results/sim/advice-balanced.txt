@@ -1,0 +1,4 @@
+balance seed 200 pieces 45 rows 8 holes 13 top 12 tokens 84 max 98 bad 0 [10, 11, 12, 12, 12, 12, 12, 12, 12, 8]
+balance seed 201 pieces 45 rows 9 holes 15 top 11 tokens 62 max 78 bad 0 [9, 10, 10, 10, 11, 11, 11, 11, 11, 11]
+balance seed 202 pieces 45 rows 10 holes 8 top 10 tokens 68 max 82 bad 0 [6, 10, 10, 9, 10, 10, 9, 8, 8, 8]
+balance seed 203 pieces 45 rows 10 holes 8 top 11 tokens 62 max 77 bad 0 [6, 11, 10, 9, 8, 10, 10, 10, 7, 7]

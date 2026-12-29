@@ -1,0 +1,6 @@
+1. Build flat surfaces early; avoid towers even if they cover cells.
+2. Use low columns on both sides first to keep the center open.
+3. Prefer top + covers minus 2 for each completed row; small is good.
+4. Watch NEXT pieces when choosing between two close spots.
+5. Clear lines early rather than stacking high and waiting.
+6. Keep a vertical well (column) open for I-pieces to enable Tetris clears.

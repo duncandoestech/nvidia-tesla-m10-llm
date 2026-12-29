@@ -1,0 +1,2 @@
+clean seed 200 pieces 25 rows 0 holes 20 top 20 tokens 60 max 77 bad 0 [0, 8, 17, 18, 16, 20, 20, 16, 5, 0]
+clean seed 201 pieces 30 rows 8 holes 1 top 7 tokens 76 max 94 bad 0 [3, 4, 7, 7, 3, 1, 5, 4, 3, 4]

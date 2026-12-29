@@ -1,0 +1,7 @@
+spread seed 100 pieces 14 rows 0 holes 13 top 11 tokens 230 max 846 bad 0 [5, 5, 7, 6, 6, 4, 11, 11, 10, 4]
+spread seed 101 pieces 14 rows 1 holes 13 top 8 tokens 308 max 734 bad 0 [4, 5, 5, 5, 6, 7, 6, 6, 8, 7]
+spread seed 102 pieces 14 rows 0 holes 13 top 10 tokens 229 max 340 bad 0 [4, 5, 5, 6, 5, 6, 8, 10, 10, 10]
+spread seed 103 pieces 14 rows 0 holes 23 top 13 tokens 190 max 336 bad 0 [5, 6, 6, 12, 13, 12, 8, 7, 4, 6]
+spread seed 104 pieces 14 rows 0 holes 12 top 11 tokens 316 max 670 bad 0 [1, 1, 6, 10, 11, 11, 9, 9, 6, 4]
+spread seed 105 pieces 14 rows 0 holes 9 top 9 tokens 190 max 571 bad 0 [6, 7, 7, 6, 7, 7, 3, 9, 7, 6]
+TOTAL spread: pieces 84 rows 1 holes 83 mean top 10.3 median tokens 230 took 348s

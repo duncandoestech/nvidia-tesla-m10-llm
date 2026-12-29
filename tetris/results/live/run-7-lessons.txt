@@ -1,0 +1,6 @@
+1. Never stack onto tall columns; fill lowest first until max height drops below 12.
+2. Keep outer wells (cols 1-2, 9-10) low and flat; build from middle only after they're safe.
+3. Verify landing column after rotate+move before dropping; wrong placement caused topout.
+4. Prefer flat placements on equal-height columns; upright pieces create spikes that block later fills.
+5. Use hold once when no clean fit exists, then look again instead of forcing mismatched drops.
+6. Track tallest column each turn; if it exceeds ~12, switch entirely to filling lowest areas.

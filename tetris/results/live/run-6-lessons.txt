@@ -1,0 +1,6 @@
+1. Never stack a piece onto a tall column to "fix" a pattern match — check the resulting height first; a perfect fit at height 16+ is still a losing move.
+2. Keep the two outer columns (1-2 and 9-10) as wells and fill from the middle only after they are low; my left side hit 10-11 while col 10 sat at 4 the whole game.
+3. Verify the actual landing column after rotate+move before dropping — my upright I landed in col 5 (height 14) instead of the intended col 10, which directly caused the topout.
+4. Prefer flat placements on equal-height columns; every upright piece I placed created a 4-high spike that could not be covered later.
+5. When no clean fit exists, use hold once and look again rather than forcing a mismatched drop into the highest area.
+6. Track the single tallest column each turn; if it exceeds ~12, switch entirely to filling the lowest columns until it drops back down.

@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TETRIS</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b22; --board:#0a0d11; --line:#242c36;
+    --ink:#e8edf2; --muted:#8a94a3; --accent:#35c9dd; --danger:#ff5d5d;
+    --mono:ui-monospace,"SF Mono","Cascadia Code","JetBrains Mono",Consolas,monospace;
+    --sans:"Segoe UI","Avenir Next","Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  html{height:100%;}
+  body{
+    min-height:100%;
+    background:var(--bg); color:var(--ink); font-family:var(--sans);
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:14px; padding:18px; -webkit-font-smoothing:antialiased;
+  }
+  #app{
+    display:grid; grid-template-columns:150px auto 150px;
+    gap:16px; align-items:start; justify-content:center;
+  }
+  .panel{display:flex; flex-direction:column; gap:14px;}
+  .card{
+    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    padding:12px;
+  }
+  .card h2{
+    font-size:10px; font-weight:600; letter-spacing:.16em; color:var(--muted);
+    text-transform:uppercase; margin-bottom:8px;
+  }
+  .stat{margin-bottom:10px;}
+  .stat:last-child{margin-bottom:0;}
+  .stat .label{font-size:10px; letter-spacing:.14em; color:var(--muted); text-transform:uppercase;}
+  .stat .value{font-family:var(--mono); font-size:22px; font-weight:700; font-variant-numeric:tabular-nums; line-height:1.2;}
+  .stat .value.small{font-size:16px;}
+  #bestVal{color:var(--accent);}
+  canvas{display:block;}
+  #holdCv,#nextCv{width:100%; height:auto;}
+  #boardWrap{
+    position:relative; width:min(302px, calc(100vw - 36px));
+    border:1px solid var(--line); border-radius:8px; overflow:hidden;
+    background:var(--board); box-shadow:0 12px 40px rgba(0,0,0,.45);
+  }
+  #board{width:100%; height:auto;}
+  /* floating score messages */
+  #msgLayer{position:absolute; inset:0; pointer-events:none; overflow:hidden;}
+  .floatMsg{
+    position:absolute; left:50%; top:38%; transform:translate(-50%,0);
+    font-family:var(--mono); font-weight:700; font-size:15px; letter-spacing:.08em;
+    color:var(--ink); text-shadow:0 2px 8px rgba(0,0,0,.8); white-space:nowrap;
+    animation:floatUp .95s ease-out forwards;
+  }
+  .floatMsg.big{font-size:19px; color:var(--accent);}
+  .floatMsg.gold{color:#f2c14e;}
+  @keyframes floatUp{
+    0%{opacity:0; transform:translate(-50%,10px);}
+    15%{opacity:1;}
+    100%{opacity:0; transform:translate(-50%,-34px);}
+  }
+  /* overlay (menu / pause / game over) */
+  #overlay{
+    position:absolute; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:14px; text-align:center;
+    background:rgba(10,13,17,.9); padding:20px; z-index:5;
+  }
+  #overlay.hidden{display:none;}
+  #title{font-size:40px; font-weight:800; letter-spacing:.14em; line-height:1;}
+  #title span:nth-child(1){color:#3ec7e0;} #title span:nth-child(2){color:#f2c14e;}
+  #title span:nth-child(3){color:#ef6a6a;} #title span:nth-child(4){color:#5fc97e;}
+  #title span:nth-child(5){color:#5b9cf5;} #title span:nth-child(6){color:#b085e0;}
+  .tagline{font-size:11px; color:var(--muted); letter-spacing:.1em; text-transform:uppercase;}
+  .ovScore{font-family:var(--mono); font-size:30px; font-weight:700;}
+  .ovLabel{font-size:10px; letter-spacing:.16em; color:var(--muted); text-transform:uppercase;}
+  .newBest{
+    font-size:11px; font-weight:700; letter-spacing:.14em; color:#0e1116;
+    background:#f2c14e; padding:4px 10px; border-radius:4px;
+  }
+  .btn{
+    font-family:var(--sans); font-size:13px; font-weight:700; letter-spacing:.12em;
+    text-transform:uppercase; color:#0e1116; background:var(--accent);
+    border:none; border-radius:6px; padding:12px 26px; cursor:pointer;
+    transition:filter .12s ease, transform .12s ease;
+  }
+  .btn:hover{filter:brightness(1.12);}
+  .btn:active{transform:scale(.97);}
+  .btn:focus-visible{outline:2px solid var(--ink); outline-offset:2px;}
+  .btn.ghostBtn{background:transparent; color:var(--muted); border:1px solid var(--line); padding:8px 14px; font-size:11px;}
+  .btn.ghostBtn:hover{color:var(--ink); border-color:var(--muted);}
+  .keysHelp{font-size:11px; color:var(--muted); line-height:1.9;}
+  .keysHelp b{
+    font-family:var(--mono); font-weight:600; color:var(--ink);
+    background:#0a0d11; border:1px solid var(--line); border-radius:4px;
+    padding:1px 5px; font-size:10px;
+  }
+  #muteBtn{width:100%;}
+  /* touch controls */
+  #touch{display:none; gap:8px; width:min(420px,100%);}
+  #touch button{
+    flex:1; min-height:52px; font-size:20px; color:var(--ink);
+    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    touch-action:none; user-select:none; -webkit-user-select:none; cursor:pointer;
+  }
+  #touch button:active{background:#222b36;}
+  #touch .wide{flex:1.4; font-size:13px; font-weight:700; letter-spacing:.08em;}
+  @media (pointer:coarse){ #touch{display:flex;} .keysHelpCard{display:none;} }
+  @media (max-width:760px){
+    body{justify-content:flex-start; padding-top:12px;}
+    #app{grid-template-columns:1fr; gap:10px; width:min(420px,100%);}
+    .panel{flex-direction:row; gap:10px;}
+    .panel .card{flex:1;}
+    .panel.left{order:1;} #boardWrap{order:2; justify-self:center;} .panel.right{order:3;}
+    .stat{margin-bottom:0;}
+    .statsCard{display:flex; gap:14px; align-items:center;}
+    .statsCard .stat .value{font-size:16px;}
+    #title{font-size:30px;}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .floatMsg{animation:msgFade .95s ease-out forwards;}
+    @keyframes msgFade{0%{opacity:0;}15%{opacity:1;}100%{opacity:0;}}
+    .btn{transition:none;}
+  }
+</style>
+</head>
+<body>
+<main id="app">
+  <aside class="panel left">
+    <section class="card">
+      <h2>Hold</h2>
+      <canvas id="holdCv" width="126" height="70"></canvas>
+    </section>
+    <section class="card statsCard">
+      <div class="stat"><div class="label">Score</div><div class="value" id="scoreVal">0</div></div>
+      <div class="stat"><div class="label">Best</div><div class="value small" id="bestVal">0</div></div>
+      <div class="stat"><div class="label">Level</div><div class="value" id="levelVal">1</div></div>
+      <div class="stat"><div class="label">Lines</div><div class="value" id="linesVal">0</div></div>
+    </section>
+  </aside>
+
+  <div id="boardWrap">
+    <canvas id="board"></canvas>
+    <div id="msgLayer"></div>
+    <div id="overlay">
+      <div id="ovContent"></div>
+    </div>
+  </div>
+
+  <aside class="panel right">
+    <section class="card">
+      <h2>Next</h2>
+      <canvas id="nextCv" width="126" height="230"></canvas>
+    </section>
+    <section class="card keysHelpCard">
+      <h2>Keys</h2>
+      <div class="keysHelp">
+        <b>←</b> <b>→</b> move<br>
+        <b>↓</b> soft drop<br>
+        <b>↑</b>/<b>X</b> rotate · <b>Z</b> ccw<br>
+        <b>Space</b> hard drop<br>
+        <b>C</b> hold · <b>P</b> pause<br>
+        <b>M</b> sound
+      </div>
+    </section>
+    <button class="btn ghostBtn" id="muteBtn">Sound: On</button>
+  </aside>
+</main>
+
+<div id="touch">
+  <button id="tLeft" aria-label="Move left">◀</button>
+  <button id="tRight" aria-label="Move right">▶</button>
+  <button id="tDown" aria-label="Soft drop">▼</button>
+  <button id="tRot" aria-label="Rotate">⟳</button>
+  <button id="tDrop" class="wide" aria-label="Hard drop">DROP</button>
+  <button id="tHold" class="wide" aria-label="Hold">HOLD</button>
+</div>
+
+<noscript><p style="color:#e8edf2">This game needs JavaScript enabled.</p></noscript>
+
+<script>
+"use strict";
+/* ================= constants ================= */
+const COLS = 10, ROWS = 20, CELL = 30;
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const DAS = 150, ARR = 40, LOCK_DELAY = 500, MAX_RESETS = 15, CLEAR_MS = 210;
+
+const COLORS = {
+  I:"#3ec7e0", O:"#f2c14e", T:"#b085e0", S:"#5fc97e",
+  Z:"#ef6a6a", J:"#5b9cf5", L:"#f0954f"
+};
+const SHAPES = {
+  I:[[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],
+  J:[[1,0,0],[1,1,1],[0,0,0]],
+  L:[[0,0,1],[1,1,1],[0,0,0]],
+  O:[[1,1],[1,1]],
+  S:[[0,1,1],[1,1,0],[0,0,0]],
+  T:[[0,1,0],[1,1,1],[0,0,0]],
+  Z:[[1,1,0],[0,1,1],[0,0,0]]
+};
+/* SRS wall kicks, guideline y-up convention (flipped on apply) */
+const KICKS_JLSTZ = {
+  "01":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+  "10":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+  "12":[[0,0],[1,0],[1,-1],[0,2],[1,2]],
+  "21":[[0,0],[-1,0],[-1,1],[0,-2],[-1,-2]],
+  "23":[[0,0],[1,0],[1,1],[0,-2],[1,-2]],
+  "32":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+  "30":[[0,0],[-1,0],[-1,-1],[0,2],[-1,2]],
+  "03":[[0,0],[1,0],[1,1],[0,-2],[1,-2]]
+};
+const KICKS_I = {
+  "01":[[0,0],[-2,0],[1,0],[-2,-1],[1,2]],
+  "10":[[0,0],[2,0],[-1,0],[2,1],[-1,-2]],
+  "12":[[0,0],[-1,0],[2,0],[-1,2],[2,-1]],
+  "21":[[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
+  "23":[[0,0],[2,0],[-1,0],[2,1],[-1,-2]],
+  "32":[[0,0],[-2,0],[1,0],[-2,-1],[1,2]],
+  "30":[[0,0],[1,0],[-2,0],[1,-2],[-2,1]],
+  "03":[[0,0],[-1,0],[2,0],[-1,2],[2,-1]]
+};
+
+/* ================= audio engine (all synthesized) ================= */
+const AudioEngine = {
+  ctx:null, master:null, musicGain:null, sfxGain:null, noiseBuf:null,
+  muted: localStorage.getItem("tetris-muted") === "1",
+  init(){
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.ctx = new AC();
+    const comp = this.ctx.createDynamicsCompressor();
+    comp.connect(this.ctx.destination);
+    this.master = this.ctx.createGain();
+    this.master.gain.value = this.muted ? 0 : 1;
+    this.master.connect(comp);
+    this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = 0.5;
+    this.musicGain.connect(this.master);
+    this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = 0.9;
+    this.sfxGain.connect(this.master);
+    const len = this.ctx.sampleRate;
+    this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = this.noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  },
+  resume(){ if (this.ctx && this.ctx.state === "suspended") this.ctx.resume(); },
+  setMuted(m){
+    this.muted = m;
+    localStorage.setItem("tetris-muted", m ? "1" : "0");
+    if (this.master) this.master.gain.value = m ? 0 : 1;
+    muteBtn.textContent = "Sound: " + (m ? "Off" : "On");
+  },
+  tone(o){ /* {f, f2, dur, type, g, at, dest, lp} */
+    if (!this.ctx) return;
+    const t = o.at ?? this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = o.type || "square";
+    osc.frequency.setValueAtTime(o.f, t);
+    if (o.f2) osc.frequency.exponentialRampToValueAtTime(Math.max(o.f2, 1), t + o.dur);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(o.g, t + (o.attack || 0.005));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + o.dur);
+    let node = osc;
+    if (o.lp) { const f = this.ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.lp; osc.connect(f); node = f; }
+    node.connect(g); g.connect(o.dest || this.sfxGain);
+    osc.start(t); osc.stop(t + o.dur + 0.05);
+  },
+  noise(o){ /* {dur, g, type, freq, q, at, dest} */
+    if (!this.ctx) return;
+    const t = o.at ?? this.ctx.currentTime;
+    const src = this.ctx.createBufferSource(); src.buffer = this.noiseBuf;
+    const f = this.ctx.createBiquadFilter();
+    f.type = o.type || "highpass"; f.frequency.value = o.freq || 6000; f.Q.value = o.q || 0.8;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(o.g, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + o.dur);
+    src.connect(f); f.connect(g); g.connect(o.dest || this.sfxGain);
+    src.start(t); src.stop(t + o.dur + 0.05);
+  },
+  move(){ this.tone({f:180, dur:0.04, type:"square", g:0.06}); },
+  rotate(){ this.tone({f:340, f2:520, dur:0.06, type:"square", g:0.09}); },
+  hold(){ this.tone({f:520, f2:390, dur:0.08, type:"triangle", g:0.13}); },
+  hard(){
+    this.noise({dur:0.09, g:0.3, type:"lowpass", freq:900});
+    this.tone({f:95, f2:48, dur:0.12, type:"sine", g:0.32});
+  },
+  lock(){ this.tone({f:140, dur:0.05, type:"sine", g:0.12}); },
+  clear(n, tspin){
+    const t = this.ctx ? this.ctx.currentTime : 0;
+    if (n >= 4) {
+      [523,659,784,1046].forEach((f,i)=>this.tone({f, dur:0.14, type:"square", g:0.16, at:t+i*0.06, lp:3200}));
+      this.noise({dur:0.3, g:0.1, type:"highpass", freq:7000, at:t});
+    } else {
+      this.tone({f:440, f2:880, dur:0.16, type:"sawtooth", g:0.12, lp:2600});
+      [523,659,784].slice(0,n+1).forEach((f,i)=>this.tone({f, dur:0.1, type:"triangle", g:0.12, at:t+0.03+i*0.04}));
+    }
+    if (tspin) this.tone({f:1568, dur:0.22, type:"sine", g:0.12, at:t+0.05});
+  },
+  combo(n){ this.tone({f:600+80*Math.min(n,8), dur:0.06, type:"square", g:0.09}); },
+  levelup(){
+    const t = this.ctx ? this.ctx.currentTime : 0;
+    [440,554,659,880].forEach((f,i)=>this.tone({f, dur:0.12, type:"triangle", g:0.16, at:t+i*0.07}));
+  },
+  over(){
+    const t = this.ctx ? this.ctx.currentTime : 0;
+    [440,349,293,220].forEach((f,i)=>this.tone({f, dur:i===3?0.5:0.22, type:"sawtooth", g:0.13, at:t+i*0.17, lp:1800}));
+  }
+};
+
+/* ---- music: original chiptune loop, tempo + layers scale with level ---- */
+const Music = {
+  bpm:118, level:1, step:0, nextTime:0, timer:null, running:false,
+  /* original melody in A minor, 4 bars x 16 sixteenth-steps: [step, midi, len] */
+  LEAD:[
+    [0,76,2],[2,72,1],[3,74,1],[4,76,2],[6,72,1],[7,69,1],[8,69,2],[10,71,1],[11,72,1],[12,74,2],[14,76,2],
+    [16,72,2],[18,69,1],[19,65,1],[20,69,2],[22,72,1],[23,74,1],[24,72,2],[26,71,1],[27,67,1],[28,71,2],[30,72,2],
+    [32,76,2],[34,72,1],[35,74,1],[36,76,2],[38,79,1],[40,76,1],[41,72,1],[42,74,2],[44,72,2],[46,71,2],
+    [48,74,2],[50,71,1],[51,67,1],[52,71,2],[54,74,1],[55,76,1],[56,74,2],[58,71,1],[59,67,1],[60,62,2],[62,64,2]
+  ],
+  BASS_ROOTS:[45,41,48,43], /* Am F C G */
+  leadMap:null,
+  setLevel(l){
+    this.level = l;
+    this.bpm = Math.min(118 + (l-1)*9, 200);
+  },
+  reset(){ this.step = 0; this.setLevel(1); },
+  start(){
+    if (!AudioEngine.ctx || this.running) return;
+    if (!this.leadMap) {
+      this.leadMap = new Map();
+      for (const [s,m,l] of this.LEAD) this.leadMap.set(s,[m,l]);
+    }
+    this.running = true;
+    this.nextTime = AudioEngine.ctx.currentTime + 0.08;
+    this.timer = setInterval(()=>this.tick(), 25);
+  },
+  stop(){ this.running = false; if (this.timer) { clearInterval(this.timer); this.timer = null; } },
+  tick(){
+    const ctx = AudioEngine.ctx;
+    if (!ctx) return;
+    while (this.nextTime < ctx.currentTime + 0.12) {
+      this.scheduleStep(this.step, this.nextTime);
+      this.nextTime += 60 / this.bpm / 4;
+      this.step = (this.step + 1) % 64;
+    }
+  },
+  scheduleStep(s, t){
+    const A = AudioEngine, stepDur = 60 / this.bpm / 4;
+    const bar = Math.floor(s / 16), inBar = s % 16;
+    /* bass: pumping eighths, octave + fifth lift at bar end */
+    if (inBar % 2 === 0) {
+      const root = this.BASS_ROOTS[bar];
+      const note = inBar === 12 ? root + 12 : inBar === 14 ? root + 7 : root;
+      A.tone({f:440*Math.pow(2,(note-69)/12), dur:stepDur*1.7, type:"triangle", g:0.22, at:t, dest:A.musicGain});
+    }
+    /* lead */
+    const ld = this.leadMap.get(s);
+    if (ld) {
+      const [m, len] = ld;
+      A.tone({f:440*Math.pow(2,(m-69)/12), dur:stepDur*len*0.92, type:"square", g:0.11, at:t, dest:A.musicGain, lp:2600});
+    }
+    /* hats from level 2, snare from level 4 */
+    if (this.level >= 2 && inBar % 2 === 1)
+      A.noise({dur:0.03, g:0.045, type:"highpass", freq:7000, at:t, dest:A.musicGain});
+    if (this.level >= 4 && (inBar === 4 || inBar === 12)) {
+      A.noise({dur:0.08, g:0.09, type:"bandpass", freq:1800, q:1, at:t, dest:A.musicGain});
+      A.tone({f:190, dur:0.05, type:"triangle", g:0.06, at:t, dest:A.musicGain});
+    }
+  }
+};
+
+/* ================= game state ================= */
+const G = {
+  board:[], cur:null, hold:null, canHold:true, bag:[], queue:[],
+  score:0, lines:0, level:1, combo:-1, b2b:false,
+  state:"menu", /* menu | playing | clearing | paused | over */
+  gravAcc:0, lockTimer:0, lockResets:0, grounded:false,
+  lastAction:null, lastKick:0,
+  clearRows:[], clearStart:0,
+  best: parseInt(localStorage.getItem("tetris-best") || "0", 10) || 0,
+  shakeUntil:0, pieces:0
+};
+const input = { left:false, right:false, down:false, leftAt:0, rightAt:0, leftArr:0, rightArr:0 };
+
+function emptyBoard(){ return Array.from({length:ROWS}, ()=>Array(COLS).fill(null)); }
+function refillBag(){
+  const t = Object.keys(SHAPES);
+  for (let i = t.length-1; i > 0; i--) { const j = Math.floor(Math.random()*(i+1)); [t[i],t[j]] = [t[j],t[i]]; }
+  G.bag.push(...t);
+}
+function nextType(){ if (G.bag.length < 7) refillBag(); return G.bag.shift(); }
+function cloneM(m){ return m.map(r=>r.slice()); }
+function rotateM(m, dir){
+  const n = m.length, out = Array.from({length:n}, ()=>Array(n).fill(0));
+  for (let y=0;y<n;y++) for (let x=0;x<n;x++)
+    if (dir > 0) out[x][n-1-y] = m[y][x]; else out[n-1-x][y] = m[y][x];
+  return out;
+}
+function collides(m, px, py){
+  for (let y=0;y<m.length;y++) for (let x=0;x<m.length;x++) {
+    if (!m[y][x]) continue;
+    const bx = px+x, by = py+y;
+    if (bx < 0 || bx >= COLS || by >= ROWS) return true;
+    if (by >= 0 && G.board[by][bx]) return true;
+  }
+  return false;
+}
+function ghostY(){
+  let y = G.cur.y;
+  while (!collides(G.cur.m, G.cur.x, y+1)) y++;
+  return y;
+}
+function gravInterval(){
+  const l = G.level;
+  return Math.max(1000 * Math.pow(0.8 - (l-1)*0.007, l-1), 20);
+}
+function spawn(){
+  const type = G.queue.shift();
+  G.queue.push(nextType());
+  const m = cloneM(SHAPES[type]);
+  G.cur = { type, m, x:Math.floor((COLS - m.length)/2), y:-1, r:0 };
+  G.canHold = true; G.gravAcc = 0; G.lockTimer = 0; G.lockResets = 0;
+  G.lastAction = null; G.lastKick = 0; G.pieces++;
+  if (collides(G.cur.m, G.cur.x, G.cur.y)) { gameOver(); return; }
+  drawSide();
+}
+function resetLockOnAction(){
+  if (G.grounded && G.lockResets < MAX_RESETS) { G.lockTimer = 0; G.lockResets++; }
+}
+function tryMove(dx){
+  if (G.state !== "playing" || !G.cur) return false;
+  if (!collides(G.cur.m, G.cur.x+dx, G.cur.y)) {
+    G.cur.x += dx; G.lastAction = "move"; resetLockOnAction(); AudioEngine.move();
+    return true;
+  }
+  return false;
+}
+function tryRotate(dir){
+  if (G.state !== "playing" || !G.cur || G.cur.type === "O") return false;
+  const from = G.cur.r, to = (from + (dir > 0 ? 1 : 3)) % 4;
+  const m = rotateM(G.cur.m, dir);
+  const table = G.cur.type === "I" ? KICKS_I : KICKS_JLSTZ;
+  const kicks = table[""+from+to];
+  for (let i=0;i<kicks.length;i++) {
+    const [kx, ky] = kicks[i];
+    if (!collides(m, G.cur.x+kx, G.cur.y-ky)) {
+      G.cur.m = m; G.cur.x += kx; G.cur.y -= ky; G.cur.r = to;
+      G.lastAction = "rotate"; G.lastKick = i; resetLockOnAction(); AudioEngine.rotate();
+      return true;
+    }
+  }
+  return false;
+}
+function softStep(){
+  if (G.state !== "playing" || !G.cur) return;
+  if (!collides(G.cur.m, G.cur.x, G.cur.y+1)) {
+    G.cur.y++; G.score++; G.lastAction = "move"; G.gravAcc = 0; updateHUD();
+  }
+}
+function hardDrop(){
+  if (G.state !== "playing" || !G.cur) return;
+  let dist = 0;
+  while (!collides(G.cur.m, G.cur.x, G.cur.y+1)) { G.cur.y++; dist++; }
+  G.score += dist * 2;
+  AudioEngine.hard();
+  lockPiece();
+}
+function doHold(){
+  if (G.state !== "playing" || !G.cur || !G.canHold) return;
+  AudioEngine.hold();
+  const t = G.cur.type;
+  if (G.hold) {
+    const m = cloneM(SHAPES[G.hold]);
+    G.cur = { type:G.hold, m, x:Math.floor((COLS-m.length)/2), y:-1, r:0 };
+    G.gravAcc = 0; G.lockTimer = 0; G.lockResets = 0; G.lastAction = null;
+  } else {
+    G.cur = null; spawn();
+  }
+  G.hold = t; G.canHold = false;
+  drawSide();
+}
+function occupied(x, y){
+  if (x < 0 || x >= COLS || y >= ROWS) return true;
+  if (y < 0) return false;
+  return !!G.board[y][x];
+}
+function detectTSpin(){
+  if (G.cur.type !== "T" || G.lastAction !== "rotate") return null;
+  const x = G.cur.x, y = G.cur.y;
+  const corners = [[x,y],[x+2,y],[x,y+2],[x+2,y+2]].map(([cx,cy])=>occupied(cx,cy));
+  const count = corners.filter(Boolean).length;
+  if (count < 3) return null;
+  const front = {0:[0,1], 1:[1,3], 2:[2,3], 3:[0,2]}[G.cur.r];
+  const full = (corners[front[0]] && corners[front[1]]) || G.lastKick === 4;
+  return full ? "full" : "mini";
+}
+function lockPiece(){
+  const tspin = detectTSpin();
+  let lockout = true;
+  for (let y=0;y<G.cur.m.length;y++) for (let x=0;x<G.cur.m.length;x++) {
+    if (!G.cur.m[y][x]) continue;
+    const by = G.cur.y + y;
+    if (by >= 0) { G.board[by][G.cur.x+x] = G.cur.type; lockout = false; }
+  }
+  G.cur = null;
+  if (lockout) { gameOver(); return; }
+  const full = [];
+  for (let y=0;y<ROWS;y++) if (G.board[y].every(c=>c)) full.push(y);
+  if (full.length) {
+    scoreClear(full.length, tspin);
+    G.clearRows = full; G.clearStart = performance.now(); G.state = "clearing";
+    AudioEngine.clear(full.length, tspin);
+    if ((full.length >= 4 || tspin) && !REDUCED) G.shakeUntil = performance.now() + 160;
+  } else {
+    if (tspin) { /* T-spin with no lines still scores */
+      const pts = (tspin === "full" ? 400 : 100) * G.level;
+      G.score += pts;
+      showMsg(tspin === "full" ? "T-SPIN" : "T-SPIN MINI", "big");
+      AudioEngine.clear(0, true);
+    }
+    G.combo = -1;
+    AudioEngine.lock();
+    updateHUD();
+    spawn();
+  }
+}
+function scoreClear(n, tspin){
+  let base = [0,100,300,500,800][n];
+  let label = ["","SINGLE","DOUBLE","TRIPLE","TETRIS!"][n];
+  if (tspin === "full") { base = [400,800,1200,1600][n]; label = "T-SPIN " + ["","SINGLE","DOUBLE","TRIPLE"][n]; }
+  else if (tspin === "mini") { base = [100,200,400][n] || 400; label = "T-SPIN MINI " + ["","SINGLE","DOUBLE"][n]; }
+  const difficult = n >= 4 || !!tspin;
+  let pts = base * G.level;
+  if (difficult && G.b2b) { pts = Math.floor(pts * 1.5); showMsg("BACK-TO-BACK", "gold"); }
+  G.b2b = difficult;
+  G.combo++;
+  if (G.combo > 0) { pts += 50 * G.combo * G.level; AudioEngine.combo(G.combo); showMsg("COMBO ×" + G.combo); }
+  G.score += pts;
+  showMsg(label + "  +" + pts.toLocaleString(), n >= 4 || tspin ? "big" : "");
+  G.lines += n;
+  const newLevel = 1 + Math.floor(G.lines / 10);
+  if (newLevel > G.level) {
+    G.level = newLevel;
+    Music.setLevel(newLevel);
+    AudioEngine.levelup();
+    showMsg("LEVEL " + newLevel, "gold");
+  }
+  if (G.score > G.best) { G.best = G.score; localStorage.setItem("tetris-best", String(G.best)); }
+  updateHUD();
+}
+function finishClear(){
+  for (const y of G.clearRows) { G.board.splice(y,1); G.board.unshift(Array(COLS).fill(null)); }
+  G.clearRows = [];
+  G.state = "playing";
+  spawn();
+}
+function gameOver(){
+  G.state = "over"; G.cur = null;
+  Music.stop(); AudioEngine.over();
+  if (G.score > G.best) { G.best = G.score; localStorage.setItem("tetris-best", String(G.best)); }
+  updateHUD();
+  showOverlay("over");
+}
+function startGame(){
+  AudioEngine.init(); AudioEngine.resume();
+  G.board = emptyBoard();
+  G.bag = []; G.queue = [nextType(), nextType(), nextType()];
+  G.hold = null; G.canHold = true;
+  G.score = 0; G.lines = 0; G.level = 1; G.combo = -1; G.b2b = false;
+  G.pieces = 0; G.clearRows = []; G.shakeUntil = 0;
+  input.left = input.right = input.down = false;
+  Music.reset();
+  G.state = "playing";
+  hideOverlay();
+  spawn();
+  Music.start();
+  updateHUD(); drawSide();
+}
+function togglePause(){
+  if (G.state === "playing" || G.state === "clearing") {
+    G.pausedFrom = G.state; G.state = "paused"; Music.stop(); showOverlay("paused");
+  } else if (G.state === "paused") {
+    G.state = G.pausedFrom || "playing"; hideOverlay(); AudioEngine.resume(); Music.start();
+  }
+}
+
+/* ================= rendering ================= */
+const boardCv = document.getElementById("board");
+const bctx = boardCv.getContext("2d");
+const holdCv = document.getElementById("holdCv"), hctx = holdCv.getContext("2d");
+const nextCv = document.getElementById("nextCv"), nctx = nextCv.getContext("2d");
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+boardCv.width = COLS*CELL*DPR; boardCv.height = ROWS*CELL*DPR;
+bctx.scale(DPR, DPR);
+holdCv.width = 126*DPR; holdCv.height = 70*DPR; hctx.scale(DPR, DPR);
+nextCv.width = 126*DPR; nextCv.height = 230*DPR; nctx.scale(DPR, DPR);
+
+function roundRect(ctx, x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r);
+  ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r);
+  ctx.closePath();
+}
+function drawCell(ctx, px, py, size, color, ghost){
+  const pad = 1.5, r = 4;
+  if (ghost) {
+    ctx.globalAlpha = 0.08; ctx.fillStyle = color;
+    roundRect(ctx, px+pad, py+pad, size-pad*2, size-pad*2, r); ctx.fill();
+    ctx.globalAlpha = 0.4; ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+    roundRect(ctx, px+pad+0.75, py+pad+0.75, size-pad*2-1.5, size-pad*2-1.5, r); ctx.stroke();
+    ctx.globalAlpha = 1;
+    return;
+  }
+  ctx.fillStyle = color;
+  roundRect(ctx, px+pad, py+pad, size-pad*2, size-pad*2, r); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.22)";
+  roundRect(ctx, px+pad+2, py+pad+2, size-pad*2-4, 3, 1.5); ctx.fill();
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  roundRect(ctx, px+pad+2, py+size-pad-5, size-pad*2-4, 3, 1.5); ctx.fill();
+}
+function drawMiniPiece(ctx, type, cx, cy, cell){
+  const m = SHAPES[type];
+  let minX=9,maxX=-1,minY=9,maxY=-1;
+  for (let y=0;y<m.length;y++) for (let x=0;x<m.length;x++) if (m[y][x]) {
+    minX=Math.min(minX,x); maxX=Math.max(maxX,x); minY=Math.min(minY,y); maxY=Math.max(maxY,y);
+  }
+  const w = (maxX-minX+1)*cell, h = (maxY-minY+1)*cell;
+  const ox = cx - w/2 - minX*cell, oy = cy - h/2 - minY*cell;
+  for (let y=0;y<m.length;y++) for (let x=0;x<m.length;x++) if (m[y][x])
+    drawCell(ctx, ox+x*cell, oy+y*cell, cell, COLORS[type], false);
+}
+function drawSide(){
+  hctx.clearRect(0,0,126,70);
+  if (G.hold) {
+    hctx.globalAlpha = G.canHold ? 1 : 0.35;
+    drawMiniPiece(hctx, G.hold, 63, 35, 18);
+    hctx.globalAlpha = 1;
+  }
+  nctx.clearRect(0,0,126,230);
+  G.queue.slice(0,3).forEach((t,i)=>drawMiniPiece(nctx, t, 63, 38 + i*76, 18));
+}
+function render(now){
+  bctx.save();
+  bctx.clearRect(0,0,COLS*CELL,ROWS*CELL);
+  if (now < G.shakeUntil) bctx.translate((Math.random()-0.5)*6, (Math.random()-0.5)*6);
+  /* grid */
+  bctx.strokeStyle = "rgba(255,255,255,0.035)"; bctx.lineWidth = 1;
+  for (let x=1;x<COLS;x++) { bctx.beginPath(); bctx.moveTo(x*CELL+0.5,0); bctx.lineTo(x*CELL+0.5,ROWS*CELL); bctx.stroke(); }
+  for (let y=1;y<ROWS;y++) { bctx.beginPath(); bctx.moveTo(0,y*CELL+0.5); bctx.lineTo(COLS*CELL,y*CELL+0.5); bctx.stroke(); }
+  /* stack */
+  for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++)
+    if (G.board[y][x]) drawCell(bctx, x*CELL, y*CELL, CELL, COLORS[G.board[y][x]], false);
+  /* clearing flash */
+  if (G.state === "clearing") {
+    const p = (now - G.clearStart) / CLEAR_MS;
+    const a = 0.75 * (1 - p);
+    bctx.fillStyle = "rgba(255,255,255," + Math.max(a,0).toFixed(3) + ")";
+    for (const y of G.clearRows) bctx.fillRect(0, y*CELL, COLS*CELL, CELL);
+  }
+  /* ghost + current */
+  if (G.cur && (G.state === "playing" || G.state === "paused")) {
+    const gy = ghostY();
+    for (let y=0;y<G.cur.m.length;y++) for (let x=0;x<G.cur.m.length;x++) {
+      if (!G.cur.m[y][x]) continue;
+      const by = gy + y;
+      if (by >= 0 && by !== G.cur.y + y) drawCell(bctx, (G.cur.x+x)*CELL, by*CELL, CELL, COLORS[G.cur.type], true);
+    }
+    for (let y=0;y<G.cur.m.length;y++) for (let x=0;x<G.cur.m.length;x++) {
+      if (!G.cur.m[y][x]) continue;
+      const by = G.cur.y + y;
+      if (by >= 0) drawCell(bctx, (G.cur.x+x)*CELL, by*CELL, CELL, COLORS[G.cur.type], false);
+    }
+  }
+  bctx.restore();
+}
+
+/* ================= HUD / overlay / messages ================= */
+const scoreVal = document.getElementById("scoreVal"), bestVal = document.getElementById("bestVal");
+const levelVal = document.getElementById("levelVal"), linesVal = document.getElementById("linesVal");
+const overlay = document.getElementById("overlay"), ovContent = document.getElementById("ovContent");
+const msgLayer = document.getElementById("msgLayer"), muteBtn = document.getElementById("muteBtn");
+
+function updateHUD(){
+  scoreVal.textContent = G.score.toLocaleString();
+  bestVal.textContent = G.best.toLocaleString();
+  levelVal.textContent = G.level;
+  linesVal.textContent = G.lines;
+}
+function showMsg(text, cls){
+  const el = document.createElement("div");
+  el.className = "floatMsg" + (cls ? " " + cls : "");
+  el.textContent = text;
+  el.style.top = (30 + Math.random()*14) + "%";
+  msgLayer.appendChild(el);
+  setTimeout(()=>el.remove(), 1000);
+}
+function showOverlay(kind){
+  overlay.classList.remove("hidden");
+  if (kind === "menu") {
+    ovContent.innerHTML =
+      '<div id="title"><span>T</span><span>E</span><span>T</span><span>R</span><span>I</span><span>S</span></div>' +
+      '<div class="tagline">ghost · hold · 7-bag · SRS kicks</div>' +
+      '<button class="btn" id="startBtn">Start</button>' +
+      '<div class="tagline">or press Enter</div>';
+    document.getElementById("startBtn").addEventListener("click", startGame);
+  } else if (kind === "paused") {
+    ovContent.innerHTML =
+      '<div id="title" style="font-size:26px;color:var(--ink)">PAUSED</div>' +
+      '<button class="btn" id="resumeBtn">Resume</button>' +
+      '<div class="tagline">or press P</div>';
+    document.getElementById("resumeBtn").addEventListener("click", togglePause);
+  } else if (kind === "over") {
+    const isNew = G.score >= G.best && G.score > 0;
+    ovContent.innerHTML =
+      '<div id="title" style="font-size:26px;color:var(--danger)">GAME OVER</div>' +
+      (isNew ? '<div class="newBest">NEW BEST</div>' : '') +
+      '<div><div class="ovLabel">Score</div><div class="ovScore">' + G.score.toLocaleString() + '</div></div>' +
+      '<div><div class="ovLabel">Best</div><div class="ovScore" style="font-size:18px;color:var(--accent)">' + G.best.toLocaleString() + '</div></div>' +
+      '<button class="btn" id="againBtn">Play Again</button>' +
+      '<div class="tagline">or press Enter</div>';
+    document.getElementById("againBtn").addEventListener("click", startGame);
+  }
+}
+function hideOverlay(){ overlay.classList.add("hidden"); }
+
+/* ================= input ================= */
+const HANDLED = new Set(["ArrowLeft","ArrowRight","ArrowDown","ArrowUp","Space","KeyX","KeyZ","KeyC","KeyP","KeyM","KeyR","Enter","Escape","ShiftLeft","ShiftRight"]);
+window.addEventListener("keydown", (e)=>{
+  if (!HANDLED.has(e.code)) return;
+  e.preventDefault();
+  AudioEngine.init(); AudioEngine.resume();
+  if (e.code === "KeyM") { AudioEngine.setMuted(!AudioEngine.muted); return; }
+  if (G.state === "menu" || G.state === "over") {
+    if (e.code === "Enter" || e.code === "Space" || e.code === "KeyR") startGame();
+    return;
+  }
+  if (e.code === "KeyP" || e.code === "Escape") { togglePause(); return; }
+  if (G.state !== "playing") return;
+  switch (e.code) {
+    case "ArrowLeft":
+      if (!input.left) { input.left = true; input.leftAt = performance.now(); input.leftArr = 0; tryMove(-1); }
+      break;
+    case "ArrowRight":
+      if (!input.right) { input.right = true; input.rightAt = performance.now(); input.rightArr = 0; tryMove(1); }
+      break;
+    case "ArrowDown": input.down = true; softStep(); break;
+    case "ArrowUp": case "KeyX": if (!e.repeat) tryRotate(1); break;
+    case "KeyZ": if (!e.repeat) tryRotate(-1); break;
+    case "Space": if (!e.repeat) hardDrop(); break;
+    case "KeyC": case "ShiftLeft": case "ShiftRight": if (!e.repeat) doHold(); break;
+  }
+});
+window.addEventListener("keyup", (e)=>{
+  if (e.code === "ArrowLeft") input.left = false;
+  if (e.code === "ArrowRight") input.right = false;
+  if (e.code === "ArrowDown") input.down = false;
+});
+document.addEventListener("visibilitychange", ()=>{
+  if (document.hidden && (G.state === "playing" || G.state === "clearing")) togglePause();
+});
+muteBtn.addEventListener("click", ()=>{ AudioEngine.init(); AudioEngine.setMuted(!AudioEngine.muted); });
+muteBtn.textContent = "Sound: " + (AudioEngine.muted ? "Off" : "On");
+
+/* touch controls */
+function bindHold(id, on, off){
+  const el = document.getElementById(id);
+  el.addEventListener("pointerdown", (e)=>{ e.preventDefault(); AudioEngine.init(); AudioEngine.resume(); on(); });
+  ["pointerup","pointerleave","pointercancel"].forEach(ev=>el.addEventListener(ev, off));
+}
+bindHold("tLeft", ()=>{ if (G.state==="playing"){ input.left=true; input.leftAt=performance.now(); input.leftArr=0; tryMove(-1);} }, ()=>{ input.left=false; });
+bindHold("tRight", ()=>{ if (G.state==="playing"){ input.right=true; input.rightAt=performance.now(); input.rightArr=0; tryMove(1);} }, ()=>{ input.right=false; });
+bindHold("tDown", ()=>{ input.down=true; softStep(); }, ()=>{ input.down=false; });
+document.getElementById("tRot").addEventListener("pointerdown", (e)=>{ e.preventDefault(); AudioEngine.init(); AudioEngine.resume(); tryRotate(1); });
+document.getElementById("tDrop").addEventListener("pointerdown", (e)=>{ e.preventDefault(); AudioEngine.init(); AudioEngine.resume(); hardDrop(); });
+document.getElementById("tHold").addEventListener("pointerdown", (e)=>{ e.preventDefault(); AudioEngine.init(); AudioEngine.resume(); doHold(); });
+
+/* ================= main loop ================= */
+let lastT = performance.now();
+function update(now){
+  const dt = Math.min(now - lastT, 100);
+  lastT = now;
+  if (G.state === "clearing" && now - G.clearStart >= CLEAR_MS) finishClear();
+  if (G.state === "playing" && G.cur) {
+    /* DAS / ARR */
+    if (input.left && now - input.leftAt > DAS) {
+      input.leftArr += dt;
+      while (input.leftArr > ARR) { input.leftArr -= ARR; if (!tryMove(-1)) break; }
+    }
+    if (input.right && now - input.rightAt > DAS) {
+      input.rightArr += dt;
+      while (input.rightArr > ARR) { input.rightArr -= ARR; if (!tryMove(1)) break; }
+    }
+    /* gravity */
+    const interval = input.down ? Math.min(gravInterval(), 35) : gravInterval();
+    G.gravAcc += dt;
+    while (G.gravAcc >= interval) {
+      G.gravAcc -= interval;
+      if (!collides(G.cur.m, G.cur.x, G.cur.y+1)) {
+        G.cur.y++; G.lastAction = "move";
+        if (input.down) { G.score++; updateHUD(); }
+      } else break;
+    }
+    /* lock delay */
+    G.grounded = collides(G.cur.m, G.cur.x, G.cur.y+1);
+    if (G.grounded) {
+      G.lockTimer += dt;
+      if (G.lockTimer >= LOCK_DELAY) lockPiece();
+    } else G.lockTimer = 0;
+  }
+  render(now);
+  requestAnimationFrame(update);
+}
+
+/* ================= boot ================= */
+G.board = emptyBoard();
+updateHUD();
+showOverlay("menu");
+requestAnimationFrame(update);
+</script>
+</body>
+</html>

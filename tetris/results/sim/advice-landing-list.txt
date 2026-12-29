@@ -1,0 +1,2 @@
+current seed 200 pieces 30 rows 3 holes 15 top 12 tokens 63 max 131 bad 0 [6, 10, 11, 11, 11, 12, 11, 11, 11, 11]
+current seed 201 pieces 27 rows 0 holes 8 top 20 tokens 63 max 76 bad 0 [0, 0, 15, 16, 12, 20, 19, 17, 17, 0]
