@@ -1,0 +1,3 @@
+game 1: game over | score 352 | lines 0 | level 1
+game 2: game over | score 330 | lines 0 | level 1
+game 3: game over | score 678 | lines 2 | level 1

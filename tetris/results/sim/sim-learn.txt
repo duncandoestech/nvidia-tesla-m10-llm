@@ -1,0 +1,7 @@
+learn seed 100 pieces 14 rows 0 holes 24 top 10 tokens 311 max 1200 bad 2 [8, 9, 9, 9, 10, 9, 8, 7, 7, 4]
+learn seed 101 pieces 14 rows 0 holes 41 top 14 tokens 90 max 103 bad 0 [2, 14, 14, 14, 11, 7, 7, 7, 11, 10]
+learn seed 102 pieces 14 rows 2 holes 8 top 7 tokens 214 max 1200 bad 2 [4, 2, 3, 5, 5, 4, 5, 3, 7, 6]
+learn seed 103 pieces 14 rows 0 holes 22 top 9 tokens 206 max 330 bad 0 [8, 8, 8, 9, 9, 8, 7, 7, 8, 6]
+learn seed 104 pieces 14 rows 1 holes 11 top 8 tokens 174 max 205 bad 0 [2, 5, 6, 5, 7, 7, 5, 7, 8, 5]
+learn seed 105 pieces 14 rows 0 holes 8 top 8 tokens 188 max 1200 bad 1 [7, 7, 7, 7, 7, 6, 4, 8, 7, 4]
+TOTAL learn: pieces 84 rows 3 holes 114 mean top 9.3 median tokens 206 took 163s

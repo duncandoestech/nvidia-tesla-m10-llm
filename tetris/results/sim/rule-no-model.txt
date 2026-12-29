@@ -1,0 +1,10 @@
+cover weight 0, row weight 0, unevenness 0: pieces survived of 150: mean 57 min 46 rows 7
+cover weight 1, row weight 0, unevenness 0: pieces survived of 150: mean 149 min 143 rows 51
+cover weight 1, row weight 2, unevenness 0: pieces survived of 150: mean 150 min 150 rows 50
+cover weight 2, row weight 2, unevenness 0: pieces survived of 150: mean 146 min 126 rows 51
+cover weight 3, row weight 3, unevenness 0: pieces survived of 150: mean 138 min 75 rows 47
+cover weight 5, row weight 3, unevenness 0: pieces survived of 150: mean 135 min 64 rows 47
+cover weight 100, row weight 3, unevenness 0: pieces survived of 150: mean 127 min 56 rows 42
+cover weight 2, row weight 2, unevenness 0.3: pieces survived of 150: mean 150 min 150 rows 53
+cover weight 3, row weight 3, unevenness 0.5: pieces survived of 150: mean 150 min 150 rows 56
+cover weight 100, row weight 3, unevenness 0.5: pieces survived of 150: mean 140 min 72 rows 52

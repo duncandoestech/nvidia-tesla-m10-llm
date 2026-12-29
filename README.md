@@ -78,6 +78,7 @@ A larger agent ([Hermes Agent](https://github.com/NousResearch/hermes-agent) on 
 - `inkling/`: Inkling 2 Mini on four dies
 - `qwen4/`: Qwen4-35B-A3B on four dies (patches, results, benchmark scripts)
 - `dory2/`: Dory 2.0 4B on one die (patches, results, benchmark scripts), also a faster engine for Qwen4
+- `tetris/`: an AI agent playing Tetris live on a desktop hosted by the M10 machine (experiment, with the failures)
 
 ## Reproducing
 

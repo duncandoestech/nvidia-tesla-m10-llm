@@ -1,0 +1,6 @@
+1. Keep column heights balanced early; one tall tower (col 5 hit 20) kills the run faster than any single mistake
+2. Vertical I-pieces in edge wells are powerful but only when that well stays open and reachable
+3. Flat placements buy time but won't save you if lines aren't cleared — prioritize clears over perfect stacking
+4. Watch for multi-line setups: a vertical I or J/T into a 2-3 row gap scores big, but only if the stack below is still low enough to reach
+5. At higher levels, speed matters more than precision — take the clear now, not the ideal placement two pieces later
+6. Avoid building tall isolated towers; spread height across columns so no single column exceeds ~12

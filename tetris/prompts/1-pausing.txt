@@ -1,0 +1,52 @@
+Play the Tetris game in the Firefox window on this desktop and get as far as you can: survive as long as possible, clear as many lines as possible, reach the highest level you can.
+
+Rules
+- You see the game with the tool look (it reads the screen and tells you what is there) and you play it with the keyboard through computer_use. Nothing else. No scripts, no developer tools, no address bar, no other programs, no reloading the page.
+- You decide every move yourself. Keep playing until look says "state: game over", then stop. Never start a second game. Do not ask questions and do not summarize in the middle.
+
+Begin: computer_use action=capture, app="Firefox", mode="ax" (needed once so the keys go to that window). Then look.
+- "start screen": run_steps with return, p. Then look.
+- "running": press p at once, then look.
+- "paused": a game is in progress, just go on with it from what look shows.
+
+Every piece is two calls:
+1. run_steps with delivery_mode="foreground" and capture_after=true: p (resume), the rotations, left/right one key per column, space (drop), p (pause again, always the LAST step). Step form: {"action":"key","keys":"left"}. At most 16 steps. Never leave the game running while you think.
+2. look. It shows the paused game: the current piece, HOLD, NEXT, the stack row by row (# = block) and the height of each column. Trust it, it is exact. Do not take pictures.
+Keys: left / right = one column, up = rotate clockwise, z = rotate counter-clockwise, space = drop, c = hold (at most once per piece), p = pause / resume.
+If look says a full row is just being cleared: run_steps p, p and look again before you play the next piece.
+If look shows ? cells that matter for your move: run_steps p, p and look again.
+If the tool asks for a new capture, repeat the capture from the beginning and then the call.
+
+Choosing the place (think briefly, decide once)
+1. Compare the heights with the table: find places where the floor under the piece fits exactly, so that no empty cell is covered. Check the low columns first and at most six places.
+2. Prefer in this order: completes a row; no covered empty cells; lowest height; flat surface afterwards. Do not build towers, and do not leave a gap more than 2 deep unless an I is coming.
+3. If the current piece fits nowhere exactly, see whether the HOLD piece or (if HOLD is empty) the first NEXT piece fits; then add c right after the first p and place that piece instead. Otherwise take the place with the fewest covered cells, as low as possible.
+4. If there are covered holes, clear the rows above them to open them again.
+5. Presses: take the start column of the rotated piece and the leftmost column you want:
+   start 4 (all pieces without rotation except O; also after "up up" and after "z"): want 1 = left 3, want 2 = left 2, want 3 = left 1, want 4 = none, want 5 = right 1, want 6 = right 2, want 7 = right 3, want 8 = right 4 (only 2 wide pieces), want 9 = right 5 (only 2 wide pieces).
+   start 5 (O; T, S, Z, J, L after one "up"): want 1 = left 4, want 2 = left 3, want 3 = left 2, want 4 = left 1, want 5 = none, want 6 = right 1, want 7 = right 2, want 8 = right 3, want 9 = right 4.
+   I after one "up" (start 6): want 1 = left 5, 2 = left 4, 3 = left 3, 4 = left 2, 5 = left 1, 6 = none, 7 = right 1, 8 = right 2, 9 = right 3, 10 = right 4.
+
+Table: rotation, leftmost column after rotating without moving, columns it covers, and the floor it needs (heights of its columns relative to each other), and how much each column grows
+- O (yellow): no rotation, leftmost 5, 2 wide, needs equal,equal; both +2
+- I (light blue) flat: no rotation, leftmost 4, 4 wide, needs 4 equal; each +1
+- I (light blue) upright: up, column 6, 1 wide, fits anywhere; +4 (from there up to 5 left or 4 right)
+- T (purple) point up: no rotation, leftmost 4, needs h,h,h; new heights h+1,h+2,h+1
+- T (purple) point down: up up, leftmost 4, needs h+1,h,h+1; new heights all h+2
+- T (purple) point right: up, leftmost 5, needs h,h+1; new heights h+3,h+2
+- T (purple) point left: z, leftmost 4, needs h+1,h; new heights h+2,h+3
+- S (green) flat: no rotation, leftmost 4, needs h,h,h+1; new heights h+1,h+2,h+2
+- S (green) upright: up, leftmost 5, needs h+1,h; new heights h+3,h+2
+- Z (red) flat: no rotation, leftmost 4, needs h+1,h,h; new heights h+2,h+2,h+1
+- Z (red) upright: up, leftmost 5, needs h,h+1; new heights h+2,h+3
+- J (dark blue) flat (corner up left): no rotation, leftmost 4, needs h,h,h; new heights h+2,h+1,h+1
+- J (dark blue) upright, hook top right: up, leftmost 5, needs h,h+2; new heights h+3,h+3
+- J (dark blue) upside down: up up, leftmost 4, needs h+1,h+1,h; new heights h+2,h+2,h+2
+- J (dark blue) upright, foot left: z, leftmost 4, needs h,h; new heights h+1,h+3
+- L (orange) flat (corner up right): no rotation, leftmost 4, needs h,h,h; new heights h+1,h+1,h+2
+- L (orange) upright, foot right: up, leftmost 5, needs h,h; new heights h+3,h+1
+- L (orange) upside down: up up, leftmost 4, needs h,h+1,h+1; new heights h+2,h+2,h+2
+- L (orange) upright, hook top left: z, leftmost 4, needs h+2,h; new heights h+3,h+3
+
+With every run_steps call write one line: "piece, rotation, wanted columns, presses".
+At game over: call look once more and report the final score, level and lines exactly as shown, and in two or three sentences how it went.

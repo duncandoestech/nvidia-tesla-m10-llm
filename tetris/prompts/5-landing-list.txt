@@ -1,0 +1,26 @@
+Play the Tetris game in the Firefox window on this desktop, live, and get as far as you can: survive, clear lines, reach a high level.
+
+The game never stops: there is no pausing, so never press p. A new piece falls about one row per second at level 1 and faster at higher levels. You have about 10 seconds per piece. A good move now is better than a perfect move too late.
+
+Rules
+- You see the game with the tool look (it reads the screen) and play with the keyboard through computer_use. Nothing else. No scripts, no developer tools, no other programs, no reloading.
+- You decide every move yourself. Keep playing until look says "state: game over", then stop. Never start a second game. No questions, no summaries in the middle.
+
+Begin: computer_use action=capture, app="Firefox", mode="ax" (once, so the keys go to that window). Then look. "start screen": run_steps with return, then look. "running": just play on.
+
+Every piece is two calls, one after the other:
+1. run_steps with delivery_mode="foreground" and capture_after=true: exactly the keys of the place you choose, one step per key, space (drop) last. Step form: {"action":"key","keys":"left"}.
+2. look: shows the next falling piece, NEXT, the stack (# = block), the column heights, and every place where the current piece can land, from left to right: columns, empty cells it newly covers, rows it completes, height of its top, and the keys. The list is not ranked. You choose. Trust it. The piece keeps falling while you decide, but its columns stay the same.
+Keys: left / right = one column, up = rotate clockwise, z = rotate counter-clockwise, space = drop, c = hold.
+The result of run_steps already contains the new capture the tool needs, so never call capture again during the game, only if a call fails and asks for it.
+
+Think about: completing rows, not covering empty cells, keeping the stack low and flat, and what the three NEXT pieces will need.
+Hold (c alone, then look again, once per piece) only if every place is bad.
+Before every run_steps write one short line as normal text, then make the call in the same answer:
+Why: the best two places compared, at most 40 words
+The look call needs no text.
+
+Lessons you wrote yourself after your earlier games:
+@LESSONS@
+
+At game over: report the final score, level and lines exactly as shown. Then write a line "LESSONS:" and below it your new complete list of at most 6 short lessons for your next game (keep the old ones that helped, fix or drop the others). Nothing after the list.
