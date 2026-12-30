@@ -1,0 +1,72 @@
+From ffe328bd1474c9a4771e70ea86031cfebe75644a Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:24:49 -0600
+Subject: [PATCH 6/8] Maxwell: Q6_K on reordered weights subtracts 32 from the
+ weights once, not with a second dot product per token
+
+Same integers, bit-identical results (perplexity per chunk at 512 and at 3 tokens, 15 of 15 texts).
+Qwen4-35B-A3B Q4_K_XL, 4 dies at 1310 MHz: 3-token step 54.33 -> 53.42 ms, 4 starts each, alternating.
+---
+ ggml/src/ggml-cuda/mmv-packed.cu | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmv-packed.cu b/ggml/src/ggml-cuda/mmv-packed.cu
+index 3b7ca7ffc..a1e1d7186 100644
+--- a/ggml/src/ggml-cuda/mmv-packed.cu
++++ b/ggml/src/ggml-cuda/mmv-packed.cu
+@@ -40,6 +40,12 @@ static __device__ __forceinline__ uint4 mmv_packed_high(const uint4 & a, const i
+                   : make_uint4((a.x >> (i - 4)) & mask, (a.y >> (i - 4)) & mask, (a.z >> (i - 4)) & mask, (a.w >> (i - 4)) & mask);
+ }
+ 
++// bytes 0..63 -> the signed bytes minus 32, no carry between them. Once per weight, not a second dot product per column
++static __device__ __forceinline__ uint32_t mmv_packed_minus32(const uint32_t a) { return (a + 0x60606060u) ^ 0x80808080u; }
++static __device__ __forceinline__ uint4 mmv_packed_minus32(const uint4 & a) {
++    return make_uint4(mmv_packed_minus32(a.x), mmv_packed_minus32(a.y), mmv_packed_minus32(a.z), mmv_packed_minus32(a.w));
++}
++
+ // 6 bit scales and mins of Q4_K/Q5_K, 4 per word
+ static __device__ __forceinline__ void mmv_packed_scales(const uint4 & h, uint32_t (&sc)[2], uint32_t (&mn)[2]) {
+     sc[0] = h.y & 0x3F3F3F3Fu;
+@@ -141,16 +147,15 @@ static __global__ void mmv_packed_kernel(const char * __restrict__ w, const bloc
+                         // ql: the nibbles n of the bytes 0..63 of a half, qh: 2 bits per weight at 2*j
+                         const int j = 2*n + k; // 32 weights
+                         const int g = 4*half + j;
+-                        const uint4 a = mmv_packed_or(mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h0, 2*j, 0x30303030u));
+-                        const uint4 b = mmv_packed_or(mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h1, 2*j, 0x30303030u));
+-                        const uint4 minus32 = make_uint4(0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u);
++                        const uint4 a = mmv_packed_minus32(mmv_packed_or(mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h0, 2*j, 0x30303030u)));
++                        const uint4 b = mmv_packed_minus32(mmv_packed_or(mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h1, 2*j, 0x30303030u)));
+                         const uint32_t s = j < 2 ? s0 : s1;
+                         const int sh = 16*(j % 2);
+ #pragma unroll
+                         for (int c = 0; c < nc; ++c) {
+                             const uint4 ua = xq[c][sb*16 + 2*g + 0], ub = xq[c][sb*16 + 2*g + 1];
+-                            const int da = mmv_packed_dot(mmv_packed_dot(0, a, ua), minus32, ua);
+-                            const int db = mmv_packed_dot(mmv_packed_dot(0, b, ub), minus32, ub);
++                            const int da = mmv_packed_dot(0, a, ua);
++                            const int db = mmv_packed_dot(0, b, ub);
+                             sd[c] += xd[c][sb*8 + g]*(float) (da*(int) (int8_t) (s >> sh) + db*(int) (int8_t) (s >> (sh + 8)));
+                         }
+                     }
+@@ -464,15 +469,15 @@ static __global__ void mmv_packed_moe_kernel(const char * __restrict__ w, const
+                         sd += d8[g]*(float) (dot*(int) ((sc[g/4] >> sh) & 0xFF)); sm += s8[g]*(float) ((mn[g/4] >> sh) & 0xFF); } }
+                 acc += dm.x*sd - dm.y*sm;
+             } else {
+-                const uint4 sc = Q(12); const float d = __half2float(((const __half *) (p + 13*512))[lane]); float sd = 0; const uint4 m32 = make_uint4(0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u, 0xE0E0E0E0u);
++                const uint4 sc = Q(12); const float d = __half2float(((const __half *) (p + 13*512))[lane]); float sd = 0;
+ #pragma unroll
+                 for (int half = 0; half < 2; ++half) { const uint4 h0 = Q(8 + 2*half), h1 = Q(8 + 2*half + 1); const uint32_t s0 = half ? sc.z : sc.x, s1 = half ? sc.w : sc.y;
+ #pragma unroll
+                     for (int k = 0; k < 2; ++k) { const uint4 v0 = Q(4*half + 2*k), v1 = Q(4*half + 2*k + 1);
+ #pragma unroll
+                         for (int n = 0; n < 2; ++n) { const int j = 2*n + k, g = 4*half + j;
+-                            const uint4 a = mmv_packed_or(mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h0, 2*j, 0x30303030u)), b = mmv_packed_or(mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h1, 2*j, 0x30303030u));
+-                            const uint4 ua = u[2*g], ub = u[2*g + 1]; const int da = mmv_packed_dot(mmv_packed_dot(0, a, ua), m32, ua), db = mmv_packed_dot(mmv_packed_dot(0, b, ub), m32, ub);
++                            const uint4 a = mmv_packed_minus32(mmv_packed_or(mmv_packed_and(v0, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h0, 2*j, 0x30303030u))), b = mmv_packed_minus32(mmv_packed_or(mmv_packed_and(v1, 4*n, 0x0F0F0F0Fu), mmv_packed_high(h1, 2*j, 0x30303030u)));
++                            const uint4 ua = u[2*g], ub = u[2*g + 1]; const int da = mmv_packed_dot(0, a, ua), db = mmv_packed_dot(0, b, ub);
+                             const uint32_t s = j < 2 ? s0 : s1; const int sh = 16*(j % 2); sd += d8[g]*(float) (da*(int) (int8_t) (s >> sh) + db*(int) (int8_t) (s >> (sh + 8))); } } }
+                 acc += d*sd;
+             }
+-- 
+2.98.0
+

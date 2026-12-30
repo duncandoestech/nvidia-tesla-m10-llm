@@ -1,0 +1,87 @@
+From 5f2101961d18f83d27e161098e6aec9149c77069 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:24:58 -0600
+Subject: [PATCH 7/8] M10_KV_PAD=n: the cache view grows in steps of n cells
+ and the pool count follows it, so both change in the same step
+
+Every new size builds and captures the graph again, 114 ms and more per step instead of 54 on 4 GM107. Default unchanged (256).
+Qwen4-35B-A3B Q4_K_XL, 4 dies, M10_KV_PAD=512 against off: 12 coding tasks 46.9 46.8 against 44.6 45.1 45.1 tok/s,
+six questions after a 19K document 28.9 29.1 against 26.5. 1024: 46.5, every step is 0.7 ms longer.
+Same text in 15 of 15 tests, perplexity identical per chunk (512 and 3 tokens at a time).
+M10_SPEC_PROF=2 prints every step in order.
+---
+ common/speculative.cpp          | 6 ++++++
+ src/llama-kv-cache.cpp          | 5 +++--
+ src/llama-memory-hybrid-idx.cpp | 8 ++++++--
+ 3 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index a0e449882..ae2989ddf 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -47,7 +47,13 @@ void common_speculative_prof(int kind, int n_tokens, int64_t us) {
+ static void spec_prof_print() {
+ 
+     static const char * names[] = { "target", "catch-up", "draft step", "round" };
++    static const bool each = getenv("M10_SPEC_PROF") != nullptr && atoi(getenv("M10_SPEC_PROF")) > 1; // 2: every step in order, in 0.1 ms
+     for (auto & [k, v] : g_spec_prof) {
++        if (each) {
++            std::string line;
++            for (float ms : v) { line += " " + std::to_string((int) (ms*10 + 0.5f)); }
++            LOG_INF("spec each: %-10s T%-2d%s\n", names[k.first], k.second, line.c_str());
++        }
+         std::sort(v.begin(), v.end());
+         double s = 0;
+         for (float x : v) { s += x; }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6da5..d2e9b3696 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1318,7 +1318,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
++    // M10_KV_PAD=n: larger steps, every new size builds the graph again and captures it again (about 60 ms each on 4 GM107)
++    static const uint32_t n_pad = getenv("M10_KV_PAD") ? std::max(256, GGML_PAD(atoi(getenv("M10_KV_PAD")), 256)) : 256;
+ 
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+@@ -1401,7 +1402,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
+ 
+     const auto & cells = v_cells[0];
+ 
+-    const uint32_t n_pad_cur = 256;
++    static const uint32_t n_pad_cur = getenv("M10_KV_PAD") ? std::max(256, GGML_PAD(atoi(getenv("M10_KV_PAD")), 256)) : 256;
+ 
+     uint32_t n_max = 0;
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d5980..02ce0f7cd 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -740,7 +740,11 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    const uint32_t n_pool = kpool_cur().n_pool_ub;
++    // with M10_KV_PAD the pool count follows n_kv, so that both sizes change in the same step and the graph is built once
++    static const bool follow = getenv("M10_KV_PAD") != nullptr;
++    const uint32_t n_follow = get_idx()->get_n_kv()/mem->get_kpool() + 8;
++    return follow && n_pool + 1 <= n_follow ? n_follow : kpool_pad(n_pool);
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+@@ -770,7 +774,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     const bool by_order = mem->get_kpool_by_order();
+ 
+-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
++    GGML_ASSERT(n_pool == get_n_kpool());
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+-- 
+2.98.0
+
