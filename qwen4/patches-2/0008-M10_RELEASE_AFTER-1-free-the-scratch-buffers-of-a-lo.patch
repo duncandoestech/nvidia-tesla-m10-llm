@@ -1,0 +1,109 @@
+From 8450b424d018ef4d55c0562023b153b69701d19b Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 15:42:52 -0600
+Subject: [PATCH 8/8] M10_RELEASE_AFTER=1: free the scratch buffers of a long
+ prompt before answering; no CUDA graph captures while a prompt is read
+ (M10_PLANS)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 14 ++++++++++++--
+ src/llama-context.cpp           | 16 +++++++++++++++-
+ src/llama-context.h             |  1 +
+ 3 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b87447077..dc256d81e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3166,6 +3166,13 @@ static bool ggml_cuda_graph_has_room(const ggml_cuda_graph * graph) {
+     return true;
+ }
+ 
++// Off while a long prompt is read: a pool that has to free buffers in the middle of a capture cannot recover, and a captured prompt
++// batch is hardly ever used again. Set by the caller before each graph (see M10_PLANS)
++static std::atomic<bool> g_ggml_cuda_capture_allowed { true };
++static void ggml_backend_cuda_set_capture(bool allowed) {
++    g_ggml_cuda_capture_allowed = allowed;
++}
++
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+@@ -3191,7 +3198,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+             if (!graph->warmup_complete) {
+                 // Warmup: need at least 2 calls with no property change on the 2nd call
+-                if (!properties_changed && ggml_cuda_graph_has_room(graph)) {
++                if (!properties_changed && g_ggml_cuda_capture_allowed && ggml_cuda_graph_has_room(graph)) {
+                     graph->warmup_complete = true;
+                     if (ggml_cuda_graph_debug_enabled()) {
+                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+@@ -3209,8 +3216,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                     }
+                 } else {
+-                    use_cuda_graph = true;
+                     cuda_graph_update_required = graph->instances.empty();
++                    use_cuda_graph = !cuda_graph_update_required || g_ggml_cuda_capture_allowed;
+                 }
+             }
+         }
+@@ -4535,6 +4542,9 @@ static bool ggml_backend_cuda_dev_wants_packed(ggml_backend_dev_t dev) {
+ }
+ 
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_cuda_set_capture") == 0) {
++        return (void *) ggml_backend_cuda_set_capture;
++    }
+     if (strcmp(name, "ggml_backend_cuda_release_cached") == 0) {
+         return (void *) ggml_backend_cuda_release_cached;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fec0fe3bc..0772adf3f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2688,7 +2688,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         {
+             static const int n_plan = getenv("M10_PLANS") ? atoi(getenv("M10_PLANS")) : 0;
+             const bool own = (int) ubatch.n_tokens <= n_plan && !sched_child && ctx_children.empty() && !moe_cache && !cparams.pipeline_parallel;
+-            if (n_plan > 0 && !own && ubatch.n_tokens >= 256 && !plans_released) {
++            // also before the first small step after a long prompt (M10_RELEASE_AFTER=1): its scratch buffers leave no room to capture graphs
++            static const bool release_after = getenv("M10_RELEASE_AFTER") != nullptr && atoi(getenv("M10_RELEASE_AFTER")) != 0;
++            const bool after_prompt = release_after && own && plans_long_prompt;
++            plans_long_prompt = !own && ubatch.n_tokens >= 256 ? true : own ? false : plans_long_prompt;
++            if (n_plan > 0 && (after_prompt || (!own && ubatch.n_tokens >= 256 && !plans_released))) {
+                 using release_t = void (*)(void);
+                 static const release_t release = [] {
+                     auto * reg = ggml_backend_reg_by_name("CUDA");
+@@ -2699,6 +2703,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     release();
+                 }
+             }
++            if (n_plan > 0) {
++                using capture_t = void (*)(bool);
++                static const capture_t set_capture = [] {
++                    auto * reg = ggml_backend_reg_by_name("CUDA");
++                    return reg ? (capture_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_capture") : nullptr;
++                }();
++                if (set_capture) {
++                    set_capture(own);
++                }
++            }
+             plans_released = !own;
+             plan_select(own ? std::pair<int, int>(ubatch.n_tokens, n_outputs) : std::pair<int, int>(0, 0));
+         }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 099eec373..a567ed96e 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -495,6 +495,7 @@ private:
+     std::map<std::pair<int, int>, plan_t> plans; // by tokens and outputs, {0, 0}: main
+     std::pair<int, int> plan_cur = { 0, 0 };
+     bool plans_released = false; // the last batch was a long one, see ggml_backend_cuda_release_cached
++    bool plans_long_prompt = false; // the last batch without a plan was a long prompt
+     int plan_id = 0;
+ 
+     void plan_select(std::pair<int, int> key);
+-- 
+2.98.0
+

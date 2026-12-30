@@ -1,4 +1,41 @@
-{"date":"27 Dec 2026","ppl":"3.248 / 3.251",
-"first":{"read":120.8,"code":21.4,"prose":21.3,"after":18.3},
-"plain":{"read":192.45,"code":21.4,"prose":21.47,"after":19.17},
-"mtp2":{"read":177.4,"code":27.15,"prose":20.2,"after":24.9}}
+{
+ "date": "30 Dec 2026",
+ "before_date": "29 Dec",
+ "right": "12/12",
+ "ppl": "3.369 / 3.369",
+ "before": {
+  "read": 189.6,
+  "tasks": 34.93,
+  "prose": 21.9,
+  "after": 23.2
+ },
+ "now": {
+  "read": 184.85,
+  "tasks": 47.12,
+  "prose": 24.99,
+  "after": 28.56,
+  "read28": 182.05
+ },
+ "note": "before: settings of 29 Dec at 1255 MHz. now: medians of 4 full runs at 1310 MHz, slow periods included (cs1, cs3, cs4, cs5 in tuning-runs.txt)",
+ "published_2026_12_27": {
+  "first": {
+   "read": 120.8,
+   "code": 21.4,
+   "prose": 21.3,
+   "after": 18.3
+  },
+  "plain": {
+   "read": 192.45,
+   "code": 21.4,
+   "prose": 21.47,
+   "after": 19.17
+  },
+  "mtp2": {
+   "read": 177.4,
+   "code": 27.15,
+   "prose": 20.2,
+   "after": 24.9
+  },
+  "ppl": "3.248 / 3.251"
+ }
+}

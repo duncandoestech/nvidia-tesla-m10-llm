@@ -1,0 +1,99 @@
+From e3047360e6d21041b4eb051b4096f9949efffd90 Mon Sep 17 00:00:00 2001
+From: duncandoestech <340738696+duncandoestech@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:59:46 -0600
+Subject: [PATCH 4/8] Diagnostics: M10_META_PROF (host time per plan), M10_ABL
+ (skip ops, wrong output, for cost measurements only)
+
+---
+ ggml/src/ggml-backend-meta.cpp  | 23 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu | 18 ++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 4d08e9ea3..e334ca202 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -2807,7 +2807,27 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     };
+ 
+ 
++    // M10_META_PROF=1: host time to hand out the work, by plan (see ggml_backend_meta_set_plan): the graphs, the exchanges
++    static const bool prof = getenv("M10_META_PROF") != nullptr;
++    struct meta_prof {
++        struct entry { std::vector<double> graphs, exchanges; size_t n_sub = 0; };
++        std::map<int, entry> e;
++        static double med(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size()/2]/1000.0; }
++        ~meta_prof() {
++            for (auto & [plan, x] : e) {
++                fprintf(stderr, "M10_META plan %d calls %zu parts %zu  median ms: graphs %.2f exchanges %.2f\n", plan, x.graphs.size(), x.n_sub, med(x.graphs), med(x.exchanges));
++            }
++        }
++    };
++    static meta_prof mp;
++    int64_t t_graphs = 0, t_exchanges = 0;
++    struct prof_guard {
++        bool on; int64_t & g; int64_t & x; size_t n;
++        ~prof_guard() { if (on) { auto & e = mp.e[g_meta_plan]; e.graphs.push_back((double) g); e.exchanges.push_back((double) x); e.n_sub = n; } }
++    } guard { prof, t_graphs, t_exchanges, backend_ctx->n_subgraphs };
++
+     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
++        const int64_t t0 = prof ? ggml_time_us() : 0;
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
+             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+@@ -2816,6 +2836,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+             }
+         }
+ 
++        const int64_t t1 = prof ? ggml_time_us() : 0;
++        t_graphs += t1 - t0;
+         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+             bool backend_allreduce_success = false;
+             if (backend_ctx->comm_ctx) {
+@@ -2835,6 +2857,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     return status;
+                 }
+             }
++            t_exchanges += prof ? ggml_time_us() - t1 : 0;
+         }
+     }
+     return GGML_STATUS_SUCCESS;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 25a13ee11..b87447077 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2845,6 +2845,20 @@ static __global__ void ggml_cuda_localize_expert_ids_kernel(char * ids, const in
+     }
+ }
+ 
++// M10_ABL="ADD,MUL,MUL_MAT 2048x512" (diagnostic, wrong output): these ops are not run, the time they really cost is the difference
++static bool m10_ablate(const ggml_tensor * node) {
++    static const std::string list = getenv("M10_ABL") ? "," + std::string(getenv("M10_ABL")) + "," : "";
++    if (list.empty()) {
++        return false;
++    }
++    const std::string op = ggml_op_name(node->op);
++    if (list.find("," + op + ",") != std::string::npos) {
++        return true;
++    }
++    return (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
++        list.find("," + op + " " + std::to_string(node->src[0]->ne[0]) + "x" + std::to_string(node->src[0]->ne[1]) + ",") != std::string::npos;
++}
++
+ // The device holds the experts [first, first + src0->ne[2]) only: rewrite the ids in place before the first MUL_MAT_ID that reads them.
+ // The other experts get -1, which all MUL_MAT_ID kernels skip and write as zeros.
+ static void ggml_cuda_localize_expert_ids(ggml_backend_cuda_context & ctx, const ggml_tensor * node, std::unordered_set<const ggml_tensor *> & done) {
+@@ -3017,6 +3031,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                if (m10_ablate(node)) {
++                    continue;
++                }
++
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+                 const int64_t m10_t0 = g_m10_prof.on ? ggml_time_us() : 0;
+                 const auto m10_mark = [&](int skipped) { if (g_m10_prof.on) { CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); g_m10_prof.add(cuda_ctx->device, node, (double)(ggml_time_us() - m10_t0), skipped); } };
+-- 
+2.98.0
+
